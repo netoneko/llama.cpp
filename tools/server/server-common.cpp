@@ -175,6 +175,23 @@ json server_slot_stats::to_json() const {
             {"token_ms",           steps.t_token_us         / 1000.0},
             {"gap_ms",             steps.t_gap_us           / 1000.0},
         };
+        // only in the final result: thr_end() has turned the start snapshot into this request's share
+        if (steps.n_thr > 0 && t_gen_last > 0 && steps.thr_done) {
+            json thr = json::array();
+            for (int i = 0; i < steps.n_thr; i++) {
+                if (steps.thr_nodes[i] == 0 && steps.thr_migrated[i] == 0) {
+                    continue; // a thread of the batch pool that this request never used
+                }
+                thr.push_back({
+                    {"thread",     i},
+                    {"compute_ms", steps.thr_compute_ns[i] / 1e6},
+                    {"barrier_ms", steps.thr_barrier_ns[i] / 1e6},
+                    {"nodes",      steps.thr_nodes[i]},
+                    {"migrated",   steps.thr_migrated[i]},
+                });
+            }
+            base["steps"]["threads"] = thr;
+        }
     }
 
     if (n_draft_tokens > 0) {

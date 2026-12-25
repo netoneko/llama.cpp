@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ggml-cpu.h"
 #include "common.h"
 #include "log.h"
 #include "llama.h"
@@ -469,6 +470,44 @@ struct server_slot_stats {
         uint64_t n_prompt_decode    = 0;
         uint64_t n_gen_decode       = 0;
         uint64_t n_iter             = 0;
+
+        // ggml CPU threadpool, per thread: computing graph nodes vs waiting in the barrier after each node
+        // (GGML_CPU_THREAD_STATS=1); ticks at the request's start, then the request's share in ns at its end
+        static constexpr int N_THR = 32;
+        int32_t  n_thr = 0;
+        bool     thr_done = false;
+        uint64_t thr_compute_ns[N_THR] = {};
+        uint64_t thr_barrier_ns[N_THR] = {};
+        uint64_t thr_nodes[N_THR]      = {};
+        uint64_t thr_migrated[N_THR]   = {};
+
+        void thr_snapshot(uint64_t * compute, uint64_t * barrier, uint64_t * nodes, uint64_t * migrated, int32_t & n) const {
+            ggml_cpu_thread_stats cur[N_THR];
+            n = ggml_cpu_get_thread_stats(cur, N_THR);
+            for (int i = 0; i < n; i++) {
+                compute[i] = cur[i].compute_ticks;
+                barrier[i] = cur[i].barrier_ticks;
+                nodes[i]   = cur[i].n_nodes;
+                migrated[i] = cur[i].n_migrated;
+            }
+        }
+        void thr_begin() {
+            thr_snapshot(thr_compute_ns, thr_barrier_ns, thr_nodes, thr_migrated, n_thr);
+        }
+        void thr_end() {
+            uint64_t c[N_THR], b[N_THR], k[N_THR], m[N_THR];
+            int32_t n = 0;
+            thr_snapshot(c, b, k, m, n);
+            n_thr = std::min(n_thr, n);
+            thr_done = true;
+            const double ns_per_tick = ggml_cpu_thread_stats_ns_per_tick();
+            for (int i = 0; i < n_thr; i++) {
+                thr_compute_ns[i] = (uint64_t) ((c[i] - thr_compute_ns[i]) * ns_per_tick);
+                thr_barrier_ns[i] = (uint64_t) ((b[i] - thr_barrier_ns[i]) * ns_per_tick);
+                thr_nodes[i]      = k[i] - thr_nodes[i];
+                thr_migrated[i]   = m[i] - thr_migrated[i];
+            }
+        }
     } steps;
 
     // these are absolute timestamps (in us)
@@ -480,6 +519,7 @@ struct server_slot_stats {
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start() {
         GGML_ASSERT(t_start == 0);
+        steps.thr_begin();
         t_start = ggml_time_us();
     }
     void set_prompt_last(int64_t t_us) {

@@ -34,6 +34,18 @@ extern "C" {
         GGML_NUMA_STRATEGY_COUNT
     };
 
+    // per-thread time of the graph loop, cumulative (GGML_CPU_THREAD_STATS=1, else returns 0): computing graph nodes
+    // vs waiting in the barrier after each node, in CPU timestamp-counter ticks; index = thread number in the pool.
+    // Subtract two snapshots, then convert with ggml_cpu_thread_stats_ns_per_tick() (measured since enabling).
+    struct ggml_cpu_thread_stats {
+        uint64_t compute_ticks;
+        uint64_t barrier_ticks;
+        uint64_t n_nodes;    // nodes counted
+        uint64_t n_migrated; // nodes dropped: the thread changed cores inside the node (per-core counters may differ)
+    };
+    GGML_BACKEND_API double ggml_cpu_thread_stats_ns_per_tick(void);
+    GGML_BACKEND_API int ggml_cpu_get_thread_stats(struct ggml_cpu_thread_stats * out, int n_max);
+
     GGML_BACKEND_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_BACKEND_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
 

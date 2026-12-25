@@ -626,6 +626,90 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #endif
 }
 
+//
+// per-thread compute / barrier-wait accounting of the graph loop (GGML_CPU_THREAD_STATS=1)
+//
+// Each thread adds, per graph node, the time spent computing the node and the time spent in the barrier after it,
+// in CPU timestamp-counter ticks: a clock_gettime per barrier would be a syscall on some kernels and distort what
+// it measures. Single writer per slot (thread ith), padded against false sharing; readers take a racy snapshot.
+// A reader subtracts two snapshots and converts with the counter rate measured since enabling.
+
+struct ggml_cpu_thread_acc {
+    uint64_t compute;
+    uint64_t barrier;
+    uint64_t nodes;
+    uint64_t migrated; // nodes whose interval crossed cores: not counted in compute/barrier
+    char     pad[64 - 4*sizeof(uint64_t)];
+};
+
+static struct ggml_cpu_thread_acc g_thread_acc[GGML_MAX_N_THREADS];
+static int      g_thread_stats_on = -1; // -1 not read yet
+static uint64_t g_thread_stats_tick0;
+static int64_t  g_thread_stats_ns0;
+
+// *cpu is the core the counter was read on where the ISA says (x86 TSC_AUX via rdtscp), else 0: per-core counters
+// are not synchronized on every machine, so an interval whose ends were read on different cores is dropped
+static inline uint64_t ggml_cpu_ticks_on(uint32_t * cpu) {
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int lo, hi, aux;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    *cpu = aux;
+    return ((uint64_t) hi << 32) | lo;
+#elif defined(__aarch64__)
+    uint64_t v;
+    __asm__ __volatile__("isb; mrs %0, cntvct_el0" : "=r"(v));
+    *cpu = 0; // the generic timer is system-wide
+    return v;
+#else
+    *cpu = 0;
+    return (uint64_t) ggml_time_us() * 1000;
+#endif
+}
+
+static inline uint64_t ggml_cpu_ticks(void) {
+    uint32_t cpu;
+    return ggml_cpu_ticks_on(&cpu);
+}
+
+static int64_t ggml_cpu_stats_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static bool ggml_cpu_thread_stats_enabled(void) {
+    if (g_thread_stats_on < 0) {
+        const char * env = getenv("GGML_CPU_THREAD_STATS");
+        g_thread_stats_on    = env && atoi(env) != 0;
+        g_thread_stats_tick0 = ggml_cpu_ticks();
+        g_thread_stats_ns0   = ggml_cpu_stats_now_ns();
+    }
+    return g_thread_stats_on > 0;
+}
+
+double ggml_cpu_thread_stats_ns_per_tick(void) {
+    if (!ggml_cpu_thread_stats_enabled()) {
+        return 0.0;
+    }
+    const uint64_t dticks = ggml_cpu_ticks() - g_thread_stats_tick0;
+    const int64_t  dns    = ggml_cpu_stats_now_ns() - g_thread_stats_ns0;
+    return dticks > 0 && dns > 0 ? (double) dns / (double) dticks : 0.0;
+}
+
+int ggml_cpu_get_thread_stats(struct ggml_cpu_thread_stats * out, int n_max) {
+    if (!ggml_cpu_thread_stats_enabled()) {
+        return 0;
+    }
+    const int n = n_max < GGML_MAX_N_THREADS ? n_max : GGML_MAX_N_THREADS;
+    for (int i = 0; i < n; i++) {
+        out[i].compute_ticks = g_thread_acc[i].compute;
+        out[i].barrier_ticks = g_thread_acc[i].barrier;
+        out[i].n_nodes       = g_thread_acc[i].nodes;
+        out[i].n_migrated    = g_thread_acc[i].migrated;
+    }
+    return n;
+}
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
     atomic_store_explicit(&tp->current_chunk, value, memory_order_relaxed);
 }
@@ -3329,6 +3413,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const bool stats = ggml_cpu_thread_stats_enabled() && state->ith < GGML_MAX_N_THREADS;
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3341,6 +3427,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        uint32_t cpu0 = 0, cpu1 = 0, cpu2 = 0;
+        const uint64_t t_node0 = stats ? ggml_cpu_ticks_on(&cpu0) : 0;
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3350,6 +3439,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
+        const uint64_t t_node1 = stats ? ggml_cpu_ticks_on(&cpu1) : 0;
+
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
@@ -3358,6 +3449,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+
+        if (stats) {
+            struct ggml_cpu_thread_acc * acc = &g_thread_acc[state->ith];
+            const uint64_t t_node2 = ggml_cpu_ticks_on(&cpu2);
+            if (cpu0 == cpu1 && cpu1 == cpu2) {
+                acc->compute += t_node1 - t_node0;
+                acc->barrier += t_node2 - t_node1;
+                acc->nodes   += 1;
+            } else {
+                acc->migrated += 1;
+            }
         }
     }
 
@@ -3518,6 +3621,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
+    ggml_cpu_thread_stats_enabled(); // read the switch once, before any worker runs
+
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
