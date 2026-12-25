@@ -710,6 +710,135 @@ int ggml_cpu_get_thread_stats(struct ggml_cpu_thread_stats * out, int n_max) {
     return n;
 }
 
+//
+// per-op accounting of the graph loop (GGML_CPU_OP_STATS=1, or =2 for single-token decode graphs only): where the compute time goes, by op, with MUL_MAT split
+// by the weight type. For each bucket and thread: ticks computing, ticks in the barrier after the node, nodes. Thread
+// 0 also adds the node's span (start of compute to end of barrier = the wall time the graph spent on it, as every
+// thread leaves the barrier together) and, for matmuls, the weight bytes, which give an effective read bandwidth.
+// Printed to stderr at exit. Buckets: [op] plain, [OP_COUNT + type] MUL_MAT by src0 type, [OP_COUNT + TYPE_COUNT
+// + op] a fused group led by op (counted once, under its first node).
+
+#define GGML_OPS_THREADS 64
+#define GGML_OPS_BUCKETS (2*GGML_OP_COUNT + GGML_TYPE_COUNT)
+
+struct ggml_cpu_op_acc {
+    uint64_t compute;
+    uint64_t barrier;
+    uint64_t nodes;
+};
+
+static struct ggml_cpu_op_acc g_op_acc[GGML_OPS_THREADS][GGML_OPS_BUCKETS];
+static uint64_t g_op_span[GGML_OPS_BUCKETS];
+static uint64_t g_op_bytes[GGML_OPS_BUCKETS];
+static uint64_t g_op_graphs;
+static int      g_op_threads;
+static int      g_op_stats_on = -1;
+
+static void ggml_cpu_op_stats_print(void);
+
+static bool ggml_cpu_op_stats_enabled(void) {
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    static atomic_int  ready;
+    if (g_op_stats_on < 0) {
+        // every worker gets here on its first graph: one reads the env and registers the printer, the rest wait
+        if (atomic_flag_test_and_set(&once)) {
+            while (!atomic_load(&ready)) {
+                ggml_thread_cpu_relax();
+            }
+            return g_op_stats_on > 0;
+        }
+        const char * env = getenv("GGML_CPU_OP_STATS");
+        g_op_stats_on = env ? atoi(env) : 0; // 1 all graphs, 2 single-token (decode) graphs only
+        if (g_op_stats_on) {
+            ggml_cpu_thread_stats_ns_per_tick(); // starts the counter-rate calibration
+            if (g_thread_stats_on <= 0) {
+                g_thread_stats_on    = 0;
+                g_thread_stats_tick0 = ggml_cpu_ticks();
+                g_thread_stats_ns0   = ggml_cpu_stats_now_ns();
+            }
+            atexit(ggml_cpu_op_stats_print);
+        }
+        atomic_store(&ready, 1);
+    }
+    return g_op_stats_on > 0;
+}
+
+static int ggml_cpu_op_bucket(const struct ggml_tensor * node, int n_fused) {
+    if (n_fused > 0) {
+        return GGML_OP_COUNT + GGML_TYPE_COUNT + node->op;
+    }
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+        return GGML_OP_COUNT + node->src[0]->type;
+    }
+    return node->op;
+}
+
+static void ggml_cpu_op_bucket_name(int b, char * buf, size_t n) {
+    if (b < GGML_OP_COUNT) {
+        snprintf(buf, n, "%s", ggml_op_name((enum ggml_op) b));
+    } else if (b < GGML_OP_COUNT + GGML_TYPE_COUNT) {
+        snprintf(buf, n, "MUL_MAT %s", ggml_type_name((enum ggml_type) (b - GGML_OP_COUNT)));
+    } else {
+        snprintf(buf, n, "fused %s+", ggml_op_name((enum ggml_op) (b - GGML_OP_COUNT - GGML_TYPE_COUNT)));
+    }
+}
+
+static void ggml_cpu_op_stats_print(void) {
+    double ns_tick;
+    {
+        const uint64_t dticks = ggml_cpu_ticks() - g_thread_stats_tick0;
+        const int64_t  dns    = ggml_cpu_stats_now_ns() - g_thread_stats_ns0;
+        ns_tick = dticks > 0 && dns > 0 ? (double) dns / (double) dticks : 0.0;
+    }
+    const int nt = g_op_threads < GGML_OPS_THREADS ? g_op_threads : GGML_OPS_THREADS;
+    if (nt <= 0 || g_op_graphs == 0) {
+        return;
+    }
+    uint64_t total_span = 0;
+    for (int b = 0; b < GGML_OPS_BUCKETS; b++) {
+        total_span += g_op_span[b];
+    }
+    fprintf(stderr, "\nggml-cpu op stats: %llu graphs, %d threads, %.3f s in graph nodes (thread 0 spans)\n",
+            (unsigned long long) g_op_graphs, nt, total_span * ns_tick * 1e-9);
+    fprintf(stderr, "%-24s %8s %10s %6s %9s %9s %7s %9s %8s\n",
+            "op", "nodes/g", "ms/graph", "share", "comp ms/g", "barr ms/g", "imbal", "MB/graph", "GB/s");
+    // order by span, largest first
+    int order[GGML_OPS_BUCKETS];
+    int no = 0;
+    for (int b = 0; b < GGML_OPS_BUCKETS; b++) {
+        if (g_op_acc[0][b].nodes) {
+            order[no++] = b;
+        }
+    }
+    for (int i = 0; i < no; i++) {
+        for (int j = i + 1; j < no; j++) {
+            if (g_op_span[order[j]] > g_op_span[order[i]]) {
+                const int t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+        }
+    }
+    for (int i = 0; i < no; i++) {
+        const int b = order[i];
+        double comp = 0, barr = 0, cmax = 0;
+        for (int t = 0; t < nt; t++) {
+            comp += g_op_acc[t][b].compute;
+            barr += g_op_acc[t][b].barrier;
+            if (g_op_acc[t][b].compute > cmax) {
+                cmax = g_op_acc[t][b].compute;
+            }
+        }
+        const double g    = (double) g_op_graphs;
+        const double span = g_op_span[b] * ns_tick * 1e-6;                   // ms, total
+        const double mb   = g_op_bytes[b] / 1e6;
+        char name[64];
+        ggml_cpu_op_bucket_name(b, name, sizeof(name));
+        fprintf(stderr, "%-24s %8.1f %10.3f %5.1f%% %9.3f %9.3f %7.2f %9.1f %8.1f\n",
+                name, g_op_acc[0][b].nodes / g, span / g, total_span ? 100.0 * g_op_span[b] / total_span : 0.0,
+                comp / nt * ns_tick * 1e-6 / g, barr / nt * ns_tick * 1e-6 / g,
+                comp > 0 ? cmax / (comp / nt) : 0.0, mb / g, span > 0 && mb > 0 ? mb / span : 0.0);
+    }
+}
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
     atomic_store_explicit(&tp->current_chunk, value, memory_order_relaxed);
 }
@@ -3414,6 +3543,21 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     const bool stats = ggml_cpu_thread_stats_enabled() && state->ith < GGML_MAX_N_THREADS;
+    bool ops = ggml_cpu_op_stats_enabled() && state->ith < GGML_OPS_THREADS;
+    if (ops && g_op_stats_on == 2) {
+        // decode only: count a graph only when its first matmul is over a single token
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const struct ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT && n->src[1]) {
+                ops = n->src[1]->ne[1] == 1;
+                break;
+            }
+        }
+    }
+    if (ops && state->ith == 0) {
+        g_op_graphs += 1;
+        g_op_threads = params.nth;
+    }
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3428,7 +3572,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         uint32_t cpu0 = 0, cpu1 = 0, cpu2 = 0;
-        const uint64_t t_node0 = stats ? ggml_cpu_ticks_on(&cpu0) : 0;
+        const uint64_t t_node0 = stats || ops ? ggml_cpu_ticks_on(&cpu0) : 0;
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
@@ -3438,8 +3582,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         } else {
             ggml_compute_forward(&params, node);
         }
+        const int op_bucket = ops ? ggml_cpu_op_bucket(node, n_fused) : 0;
 
-        const uint64_t t_node1 = stats ? ggml_cpu_ticks_on(&cpu1) : 0;
+        const uint64_t t_node1 = stats || ops ? ggml_cpu_ticks_on(&cpu1) : 0;
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -3460,6 +3605,23 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 acc->nodes   += 1;
             } else {
                 acc->migrated += 1;
+            }
+        }
+
+        if (ops) {
+            uint32_t cpu3 = 0;
+            const uint64_t t_node3 = ggml_cpu_ticks_on(&cpu3);
+            if (cpu0 == cpu1 && cpu1 == cpu3) {
+                struct ggml_cpu_op_acc * oa = &g_op_acc[state->ith][op_bucket];
+                oa->compute += t_node1 - t_node0;
+                oa->barrier += t_node3 - t_node1;
+                oa->nodes   += 1;
+                if (state->ith == 0) {
+                    g_op_span[op_bucket] += t_node3 - t_node0;
+                    if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+                        g_op_bytes[op_bucket] += ggml_nbytes(node->src[0]);
+                    }
+                }
             }
         }
     }
