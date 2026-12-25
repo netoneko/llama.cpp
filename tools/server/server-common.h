@@ -454,6 +454,23 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // wall time of each step of the server loop while this slot was being processed (us), see update_slots()
+    // prompt_* is a step that ran while the slot was still processing its prompt, gen_* one while it was generating
+    // note: a step that served several slots is counted in full for each of them; with -np 1 the split is exact
+    struct steps {
+        int64_t  t_pre_decode_us    = 0; // build the batch (pre_decode)
+        int64_t  t_prompt_decode_us = 0; // llama_process + synchronize, prompt batches
+        int64_t  t_gen_decode_us    = 0; // llama_process + synchronize, one generated token per call
+        int64_t  t_gen_decode_max   = 0;
+        int64_t  t_post_decode_us   = 0; // sampling, detokenize, stop checks, responses (post_decode)
+        int64_t  t_sample_us        = 0; // common_sampler_sample + accept
+        int64_t  t_token_us         = 0; // token_to_piece + process_token
+        int64_t  t_gap_us           = 0; // between two loop iterations of a generating slot (queue, other tasks)
+        uint64_t n_prompt_decode    = 0;
+        uint64_t n_gen_decode       = 0;
+        uint64_t n_iter             = 0;
+    } steps;
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

@@ -161,6 +161,22 @@ json server_slot_stats::to_json() const {
         {"predicted_per_second",   n_gen_tps()},
     };
 
+    if (steps.n_iter > 0) {
+        base["steps"] = {
+            {"n_iter",             steps.n_iter},
+            {"pre_decode_ms",      steps.t_pre_decode_us    / 1000.0},
+            {"prompt_decode_n",    steps.n_prompt_decode},
+            {"prompt_decode_ms",   steps.t_prompt_decode_us / 1000.0},
+            {"gen_decode_n",       steps.n_gen_decode},
+            {"gen_decode_ms",      steps.t_gen_decode_us    / 1000.0},
+            {"gen_decode_max_ms",  steps.t_gen_decode_max   / 1000.0},
+            {"post_decode_ms",     steps.t_post_decode_us   / 1000.0},
+            {"sample_ms",          steps.t_sample_us        / 1000.0},
+            {"token_ms",           steps.t_token_us         / 1000.0},
+            {"gap_ms",             steps.t_gap_us           / 1000.0},
+        };
+    }
+
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;

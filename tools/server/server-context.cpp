@@ -1618,6 +1618,7 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+        step_phase.assign(slots.size(), 0);
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -3748,6 +3749,11 @@ private:
     int64_t n_decode      = 0;
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
+
+    // per-slot step timings, see update_slots(): the phase of each slot at the start of the iteration
+    // (0 idle, 1 prompt, 2 generating), sized once with the slots so the loop does not allocate
+    std::vector<uint8_t> step_phase;
+    int64_t t_iter_end_prev = 0;
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -3873,9 +3879,30 @@ private:
             }
         }
 
+        // per-slot step timings (server_slot_stats::steps): which slots this iteration serves, and in which phase
+        const int64_t t_iter_start = ggml_time_us();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            step_phase[i] = !slots[i].is_processing() ? 0 : slots[i].state == SLOT_STATE_GENERATING ? 2 : 1;
+            if (step_phase[i] == 2 && t_iter_end_prev > 0) {
+                slots[i].stats.steps.t_gap_us += t_iter_start - t_iter_end_prev;
+            }
+        }
+        // add one step's time to the slots this iteration serves; a slot released in post_decode() has already
+        // sent its timings and gets nothing more
+        auto add_step = [&](auto && fn) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (step_phase[i] != 0 && slots[i].is_processing()) {
+                    fn(slots[i].stats.steps, step_phase[i] == 2);
+                }
+            }
+        };
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            const int64_t t0 = ggml_time_us();
             pre_decode();
+            const int64_t dt = ggml_time_us() - t0;
+            add_step([&](auto & st, bool) { st.n_iter += 1; st.t_pre_decode_us += dt; });
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3930,10 +3957,19 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                const int64_t t0 = ggml_time_us();
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
+                const int64_t dt = ggml_time_us() - t0;
+                add_step([&](auto & st, bool gen) {
+                    if (gen) {
+                        st.t_gen_decode_us += dt; st.n_gen_decode += 1; st.t_gen_decode_max = std::max(st.t_gen_decode_max, dt);
+                    } else {
+                        st.t_prompt_decode_us += dt; st.n_prompt_decode += 1;
+                    }
+                });
 
                 if (ok) {
                     // move the head of the batch forward with the number of tokens we just processed
@@ -3953,13 +3989,18 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                const int64_t t0 = ggml_time_us();
                 post_decode(n_tokens, off);
+                const int64_t dt = ggml_time_us() - t0;
+                add_step([&](auto & st, bool) { st.t_post_decode_us += dt; });
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
         }
+
+        t_iter_end_prev = ggml_time_us();
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -5283,6 +5324,7 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
+            const int64_t t_sample0 = ggml_time_us();
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
@@ -5291,6 +5333,7 @@ private:
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+            slot.stats.steps.t_sample_us += ggml_time_us() - t_sample0;
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
@@ -5305,6 +5348,7 @@ private:
 
             slot.stats.update_gen_last();
 
+            const int64_t t_token0 = ggml_time_us();
             completion_token_output result;
             result.tok          = id;
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
@@ -5314,7 +5358,9 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
-            if (!process_token(result, slot)) {
+            const bool has_next = process_token(result, slot);
+            slot.stats.steps.t_token_us += ggml_time_us() - t_token0;
+            if (!has_next) {
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
