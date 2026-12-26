@@ -81,6 +81,7 @@ static constexpr ggml_hrx_arch ggml_hrx_archs[] = {
     { "gfx1150", "gfx1150", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     { "gfx1151", "gfx1151", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     { "gfx1152", "gfx1152", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1153", "gfx1153", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     // RDNA4. Only gfx1201 is tuned.
     { "gfx1200", "gfx1200", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_32BIT, GGML_HRX_WG_16BIT, &ggml_hrx_tune_rdna4 },
     { "gfx1201", "gfx1201", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_32BIT, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx1201 },
