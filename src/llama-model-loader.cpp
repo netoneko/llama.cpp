@@ -1170,11 +1170,22 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
+    ggml_backend_dev_t refused = nullptr;
     for (const auto & cur : *buft_list) {
         ggml_backend_dev_t cur_dev = cur.first;
         ggml_backend_buffer_type_t cur_buft = cur.second;
         if (weight_buft_supported(hparams, tensor, scale_meta, op, cur_buft, cur_dev)) {
+            // A weight of an offloaded layer that its GPU refuses is computed on the CPU, twice over the bus for each token,
+            // and nothing says so (LFM3's Q6_K tensors, half its decode time).
+            if (refused && ggml_backend_dev_type(cur_dev) == GGML_BACKEND_DEVICE_TYPE_CPU && getenv("GGML_HIP_ALLOW_CPU") == nullptr) {
+                throw std::runtime_error(format("%s cannot run %s on %s (%s), it would fall back to the CPU; GGML_HIP_ALLOW_CPU=1 allows that",
+                    ggml_backend_dev_name(refused), ggml_op_name(op), tensor->name, ggml_type_name(tensor->type)));
+            }
             return cur_buft;
+        }
+        const auto type = ggml_backend_dev_type(cur_dev);
+        if (refused == nullptr && (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            refused = cur_dev;
         }
     }
 
