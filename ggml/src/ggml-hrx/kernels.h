@@ -179,6 +179,7 @@ inline constexpr ggml_hrx_loomb_file ggml_hrx_targets[] = {
     { "gfx1150", ggml_hrx_target_gfx1150, sizeof(ggml_hrx_target_gfx1150) },
     { "gfx1151", ggml_hrx_target_gfx1151, sizeof(ggml_hrx_target_gfx1151) },
     { "gfx1152", ggml_hrx_target_gfx1152, sizeof(ggml_hrx_target_gfx1152) },
+    { "gfx1153", ggml_hrx_target_gfx1153, sizeof(ggml_hrx_target_gfx1153) },
     { "gfx1200", ggml_hrx_target_gfx1200, sizeof(ggml_hrx_target_gfx1200) },
     { "gfx1201", ggml_hrx_target_gfx1201, sizeof(ggml_hrx_target_gfx1201) },
 };
