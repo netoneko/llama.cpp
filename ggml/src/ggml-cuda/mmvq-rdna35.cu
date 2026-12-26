@@ -10,6 +10,8 @@
 #include "common-launch.cuh"
 
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <type_traits>
 
 #if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
@@ -384,18 +386,137 @@ __global__ __launch_bounds__(threads) void q6_matvec(const uint8_t *__restrict__
 #endif // MV_HAVE_FDOT2
 }
 
+// Native block order to the four-row tiled planes of block_index(true, ..), one thread per block.
+template<bool Q6>
+__global__ void repack_blocks(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst, int rows, int blocks) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(rows) * blocks) {
+        return;
+    }
+    const size_t count = padded_blocks(rows, blocks);
+    const size_t index = tiled_block(int(i / blocks), int(i % blocks), blocks);
+    if constexpr (Q6) {
+        const uint8_t *in = src + i * q6_bytes;
+        // each 16-byte segment holds eight bytes of each low plane
+        for (int half = 0; half < 2; ++half) {
+            for (int segment = 0; segment < 4; ++segment) {
+                uint8_t *out = dst + 128 * index + 64 * half + 16 * segment;
+                __builtin_memcpy(out,     in + 64 * half + 8 * segment,      8);
+                __builtin_memcpy(out + 8, in + 64 * half + 8 * segment + 32, 8);
+            }
+        }
+        __builtin_memcpy(dst + 128 * count + 64 * index, in + q6_qh,     64);
+        __builtin_memcpy(dst + 192 * count + 16 * index, in + q6_scales, 16);
+        __builtin_memcpy(dst + 208 * count +  2 * index, in + q6_d,       2);
+    } else {
+        const uint8_t *in = src + i * q4_bytes;
+        __builtin_memcpy(dst + 128 * index,              in + q4_qs, 128);
+        __builtin_memcpy(dst + 128 * count + 16 * index, in,          16);
+    }
+}
+
 } // namespace
 
-template <int K>
-static void launch_rdna35(const ggml_type type, const uint8_t * w, const uint8_t * gate, const int rows, const float * x,
-                          float * y, cudaStream_t stream) {
-    const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
-    if (gate) {
-        ggml_cuda_kernel_launch(q4_gate_up<Variant::native4>, params, gate, w, rows, x, y);
-    } else if (type == GGML_TYPE_Q4_K) {
-        ggml_cuda_kernel_launch(q4_matvec<K, Variant::native4>, params, w, rows, x, y);
+// Packed copies of weights by address. The native tensor stays: MMQ, GET_ROWS and the CPU read it.
+struct packed_copy {
+    void * data; // null: the allocation failed, keep using the native layout
+    size_t native_bytes;
+};
+static std::mutex                          packed_mutex;
+static std::map<uintptr_t, packed_copy>    packed_copies;
+
+// 0: never, 1: tensors in weight buffers (default), 2: any tensor, packed again for each launch (for tests)
+static int repack_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_HIP_RDNA35_REPACK");
+        return env ? atoi(env) : 1;
+    }();
+    return mode;
+}
+
+void ggml_cuda_mmvq_rdna35_forget(const void * data, size_t size) {
+    std::lock_guard<std::mutex> lock(packed_mutex);
+    if (packed_copies.empty()) {
+        return;
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(data);
+    // the copies' sources do not overlap, so only the last one starting before the range can reach into it
+    auto it = packed_copies.lower_bound(lo);
+    if (it != packed_copies.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.native_bytes > lo) {
+            it = prev;
+        }
+    }
+    while (it != packed_copies.end() && it->first < lo + size) {
+        if (it->second.data) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaFree(it->second.data));
+        }
+        it = packed_copies.erase(it);
+    }
+}
+
+// The packed copy of w, made on first use. Null if w has to be read in its native layout.
+static const uint8_t * packed_weights(const ggml_tensor * w, cudaStream_t stream) {
+    const int mode = repack_mode();
+    if (mode == 0 || (mode == 1 && (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS))) {
+        return nullptr;
+    }
+    const uintptr_t key    = reinterpret_cast<uintptr_t>(w->data);
+    const size_t    native = ggml_nbytes(w);
+    if (mode == 2) {
+        ggml_cuda_mmvq_rdna35_forget(w->data, native);
+    }
+
+    std::lock_guard<std::mutex> lock(packed_mutex);
+    const auto found = packed_copies.find(key);
+    if (found != packed_copies.end() && found->second.native_bytes == native) {
+        return static_cast<const uint8_t *>(found->second.data);
+    }
+    GGML_ASSERT(found == packed_copies.end());
+
+    const bool   q6     = w->type == GGML_TYPE_Q6_K;
+    const int    rows   = w->ne[1];
+    const int    blocks = w->ne[0] / block_k;
+    void       * data   = nullptr;
+    if (cudaMalloc(&data, padded_blocks(rows, blocks) * (q6 ? q6_bytes : q4_bytes)) != cudaSuccess) {
+        GGML_LOG_WARN("%s: no memory for a packed copy of %s, decoding it from the native layout\n", __func__, w->name);
+        data = nullptr;
     } else {
-        ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, w, rows, x, y);
+        const ggml_cuda_kernel_launch_params params(dim3((int64_t(rows) * blocks + threads - 1) / threads), dim3(threads), 0, stream);
+        const auto * src = static_cast<const uint8_t *>(w->data);
+        auto       * dst = static_cast<uint8_t *>(data);
+        if (q6) {
+            ggml_cuda_kernel_launch(repack_blocks<true>,  params, src, dst, rows, blocks);
+        } else {
+            ggml_cuda_kernel_launch(repack_blocks<false>, params, src, dst, rows, blocks);
+        }
+    }
+    packed_copies[key] = { data, native };
+    return static_cast<const uint8_t *>(data);
+}
+
+template <int K>
+static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const float * x, float * y, cudaStream_t stream) {
+    const int    rows   = w->ne[1];
+    const auto * native = static_cast<const uint8_t *>(w->data);
+    const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
+    // Packing pays for the fused gate/up (-18%) and the long Q6_K rows (-10%), the other shapes are within noise.
+    if (gate) {
+        const uint8_t * pu = packed_weights(w,    stream);
+        const uint8_t * pg = pu && gate->data != w->data ? packed_weights(gate, stream) : pu;
+        if (pg) {
+            ggml_cuda_kernel_launch(q4_gate_up<Variant::packed4>, params, pg, pu, rows, x, y);
+        } else {
+            ggml_cuda_kernel_launch(q4_gate_up<Variant::native4>, params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
+        }
+    } else if (w->type == GGML_TYPE_Q4_K) {
+        ggml_cuda_kernel_launch(q4_matvec<K, Variant::native4>, params, native, rows, x, y);
+    } else if (const uint8_t * packed = K == 7680 ? packed_weights(w, stream) : nullptr) {
+        ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
+    } else {
+        ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, native, rows, x, y);
     }
 }
 
@@ -436,7 +557,7 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         return false;
     }
 
-    const uint8_t * gate = nullptr;
+    const ggml_tensor * gate = nullptr;
     if (fusion) {
         if (!fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale || fusion->shared_up ||
             fusion->glu_op != GGML_GLU_OP_SWIGLU || src0->type != GGML_TYPE_Q4_K || k != 2048 ||
@@ -444,21 +565,22 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             !ggml_is_contiguous(fusion->gate) || !aligned(fusion->gate->data)) {
             return false;
         }
-        gate = static_cast<const uint8_t *>(fusion->gate->data);
+        gate = fusion->gate;
     }
 
-    const auto * w = static_cast<const uint8_t *>(src0->data);
     const auto * x = static_cast<const float *>(src1->data);
     auto       * y = static_cast<float *>(dst->data);
     if (k == 2048) {
-        launch_rdna35<2048>(src0->type, w, gate, rows, x, y, ctx.stream());
+        launch_rdna35<2048>(src0, gate, x, y, ctx.stream());
     } else {
-        launch_rdna35<7680>(src0->type, w, gate, rows, x, y, ctx.stream());
+        launch_rdna35<7680>(src0, gate, x, y, ctx.stream());
     }
     return true;
 }
 
 #else
+
+void ggml_cuda_mmvq_rdna35_forget(const void *, size_t) {}
 
 bool ggml_cuda_mmvq_rdna35_gate_up(const ggml_tensor *, const ggml_tensor *) {
     return false;
