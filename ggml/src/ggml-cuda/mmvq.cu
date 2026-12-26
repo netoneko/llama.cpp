@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-rdna35.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -1967,6 +1968,10 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+    }
+
+    if (ggml_cuda_mmvq_rdna35(ctx, src0, src1, ids, dst, fusion)) {
+        return;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
