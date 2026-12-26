@@ -44,8 +44,10 @@ else()
 endif()
 
 find_package(hip     REQUIRED)
-find_package(hipblas REQUIRED)
-find_package(rocblas REQUIRED)
+if (NOT GGML_HIP_NO_HIPBLAS)
+    find_package(hipblas REQUIRED)
+    find_package(rocblas REQUIRED)
+endif()
 
 if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
@@ -55,7 +57,7 @@ if (${hip_VERSION} VERSION_LESS 6.3)
     message(FATAL_ERROR "At least ROCM/HIP V6.3 is required")
 endif()
 
-message(STATUS "HIP and hipBLAS found")
+message(STATUS "HIP found (hipBLAS: ${GGML_HIP_NO_HIPBLAS} means off)")
 
 file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
@@ -135,4 +137,10 @@ if (GGML_HIP_RCCL)
     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
 endif()
 
-target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+if (GGML_HIP_NO_HIPBLAS)
+    # A HIP runtime without hipBLAS (Akuma's): every matrix product goes through ggml's own kernels.
+    add_compile_definitions(GGML_HIP_NO_HIPBLAS)
+    target_link_libraries(ggml-hip PRIVATE ggml-base hip::host)
+else()
+    target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+endif()

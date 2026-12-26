@@ -3687,6 +3687,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_BF16) {
                     return false;
                 }
+#ifdef GGML_HIP_NO_HIPBLAS
+                // No BLAS: refuse what only BLAS would compute, so it runs on the CPU. A MUL_MAT_ID
+                // that takes the per-expert fallback is refused whole.
+                if (op->op == GGML_OP_MUL_MAT ? ggml_cuda_mul_mat_needs_blas(op, dev_ctx->device)
+                                              : ggml_cuda_mul_mat_id_needs_sync(op, ggml_cuda_info().devices[dev_ctx->device].cc)) {
+                    return false;
+                }
+#endif // GGML_HIP_NO_HIPBLAS
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
                 // the BF16 result paths are not tested on AMD and Moore Threads GPUs
                 if (op->type != GGML_TYPE_F32) {
@@ -3764,6 +3772,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_OUT_PROD:
+#ifdef GGML_HIP_NO_HIPBLAS
+            return false; // always a BLAS product
+#endif // GGML_HIP_NO_HIPBLAS
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
@@ -4141,6 +4152,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_SOLVE_TRI:
+#ifdef GGML_HIP_NO_HIPBLAS
+            return !ggml_cuda_solve_tri_needs_blas(op);
+#endif // GGML_HIP_NO_HIPBLAS
             return true;
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);

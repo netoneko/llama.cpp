@@ -261,7 +261,7 @@ void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int64_t ne02 = src0->ne[2];
     const int64_t ne03 = src0->ne[3];
 
-    if (n <= MAX_N_FAST && k <= MAX_K_FAST) {
+    if (!ggml_cuda_solve_tri_needs_blas(dst)) {
         solve_tri_f32_cuda((const float *) src0->data, (const float *) src1->data, (float *) dst->data, n, k,
                            src0->ne[2], src0->ne[3], src0->nb[2] / sizeof(float), src0->nb[3] / sizeof(float),
                            src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float), dst->nb[2] / sizeof(float),
@@ -272,4 +272,8 @@ void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                              src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float), dst->nb[2] / sizeof(float),
                              dst->nb[3] / sizeof(float), ctx.stream());
     }
+}
+
+bool ggml_cuda_solve_tri_needs_blas(const ggml_tensor * dst) {
+    return !(dst->src[0]->ne[0] <= MAX_N_FAST && dst->src[1]->ne[0] <= MAX_K_FAST);
 }
