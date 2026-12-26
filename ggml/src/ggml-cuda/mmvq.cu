@@ -519,6 +519,32 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// RDNA3.5 decode (ncols_dst = 1), measured on the 4-CU Radeon 840M (gfx1153) with LFM3 Q4_K_M:
+// nwarps x rows_per_block 1x1 (the default) 17.4 tok/s, 1x2 18.7, 1x4 19.3, 2x2 18.9, 4x4 19.5.
+// The gain is small because the kernel is bound by instruction issue (Q4_K unpacking), not by
+// loads in flight. Override with -DGGML_HIP_MMVQ_RDNA3_5_NWARPS=/ROWS=.
+#ifndef GGML_HIP_MMVQ_RDNA3_5_NWARPS
+#define GGML_HIP_MMVQ_RDNA3_5_NWARPS 4
+#endif
+#ifndef GGML_HIP_MMVQ_RDNA3_5_ROWS
+#define GGML_HIP_MMVQ_RDNA3_5_ROWS 4
+#endif
+static constexpr __host__ __device__ bool mmvq_rdna3_5_many_rows(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
@@ -670,6 +696,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && mmvq_rdna3_5_many_rows(type)) {
+        return GGML_HIP_MMVQ_RDNA3_5_NWARPS;
+    }
     return 1;
 }
 
@@ -728,6 +757,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             default:
                 return 1;
         }
+    }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && mmvq_rdna3_5_many_rows(type)) {
+        return GGML_HIP_MMVQ_RDNA3_5_ROWS;
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         switch (ncols_dst) {
