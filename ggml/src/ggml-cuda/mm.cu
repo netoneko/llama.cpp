@@ -572,8 +572,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 // Change the two together. A product this calls native but the routing sends to BLAS stops at
 // hipblasCreate's refusal (ggml-cuda/hip-noblas.cu) rather than running wrong.
 bool ggml_cuda_mul_mat_needs_blas(const ggml_tensor * dst, int device) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
+    // supports_op runs before allocation, when data is null and every alignment test passes.
+    // A view's data is view_offs past its source, which allocation aligns, so the tests are
+    // asked about that offset instead (0x10000 stands in for the aligned base).
+    ggml_tensor a0 = *dst->src[0];
+    ggml_tensor a1 = *dst->src[1];
+    for (ggml_tensor * t : {&a0, &a1}) {
+        if (t->data == nullptr) {
+            t->data = reinterpret_cast<void *>(uintptr_t{0x10000} + t->view_offs);
+        }
+    }
+    const ggml_tensor * src0 = &a0;
+    const ggml_tensor * src1 = &a1;
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const bool bad_padding_clear = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE

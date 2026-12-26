@@ -3689,7 +3689,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
 #ifdef GGML_HIP_NO_HIPBLAS
                 // No BLAS: refuse what only BLAS would compute, so it runs on the CPU. A MUL_MAT_ID
-                // that takes the per-expert fallback is refused whole.
+                // that takes the per-expert fallback is refused whole. FP8 and NVFP4 weights fall
+                // back to cuBLAS/cuBLASLt on shapes and alignments the routing cannot see from
+                // here (a view's byte offset), so they are refused outright.
+                if (a->type == GGML_TYPE_F8_E4M3 || a->type == GGML_TYPE_NVFP4) {
+                    return false;
+                }
                 if (op->op == GGML_OP_MUL_MAT ? ggml_cuda_mul_mat_needs_blas(op, dev_ctx->device)
                                               : ggml_cuda_mul_mat_id_needs_sync(op, ggml_cuda_info().devices[dev_ctx->device].cc)) {
                     return false;
