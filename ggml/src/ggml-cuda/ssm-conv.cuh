@@ -37,5 +37,11 @@ struct ggml_cuda_gated_conv_step {
     float       * y;
     int           n_hist;
     int           channels;
+    int64_t       stride; // floats between two tokens of b, x and c (batch only)
 };
 void ggml_cuda_op_gated_conv_step(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_conv_step & args);
+
+// The same for n_tokens of one sequence, b, x, c and y being [channels, n_tokens]. The rows stay as they are: a thread
+// takes four channels down the tokens. y may be c but must not overlap b or x; the history comes from `state` and goes to
+// args.state in a second launch.
+void ggml_cuda_op_gated_conv_batch(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_conv_step & args, const float * state, int n_tokens);

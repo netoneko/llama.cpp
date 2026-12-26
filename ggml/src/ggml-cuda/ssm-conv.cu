@@ -350,3 +350,119 @@ void ggml_cuda_op_gated_conv_step(ggml_backend_cuda_context & ctx, const ggml_cu
     const ggml_cuda_kernel_launch_params params(dim3((args.channels + 127) / 128), dim3(128), 0, ctx.stream());
     ggml_cuda_kernel_launch(gated_conv_step, params, args);
 }
+
+static constexpr int GATED_CONV_CHUNK = 32; // tokens a block
+static constexpr int GATED_CONV_HIST  = 6;
+
+static __global__ void gated_conv_batch(const ggml_cuda_gated_conv_step a, const float * __restrict__ state, const int n_tokens) {
+    constexpr int H = GATED_CONV_HIST;
+    const int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= a.channels) {
+        return;
+    }
+    const int C  = a.channels;
+    const int t0 = blockIdx.y * GATED_CONV_CHUNK;
+    const int t1 = min(t0 + GATED_CONV_CHUNK, n_tokens);
+
+    // w is [H + 1, channels]: four channels are 28 consecutive floats
+    float w[4][H + 1];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+#pragma unroll
+        for (int h = 0; h <= H; ++h) {
+            w[q][h] = a.w[(i + q) * (H + 1) + h];
+        }
+    }
+    const auto load = [&](const float * p, const int t) {
+        float4 v;
+        __builtin_memcpy(&v, p + size_t(t) * a.stride + i, sizeof(v));
+        return v;
+    };
+    float win[H + 1][4];
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        const int t = t0 - H + h;
+        if (t < 0) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                win[h][q] = state[(i + q) * H + H + t];
+            }
+        } else {
+            const float4 b = load(a.b, t);
+            const float4 x = load(a.x, t);
+            win[h][0] = b.x * x.x;
+            win[h][1] = b.y * x.y;
+            win[h][2] = b.z * x.z;
+            win[h][3] = b.w * x.w;
+        }
+    }
+    // eight tokens' loads in flight
+    constexpr int U = 8;
+#pragma unroll 1
+    for (int tb = t0; tb < t1; tb += U) {
+        float4 b[U], x[U], c[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (tb + u < t1) {
+                b[u] = load(a.b, tb + u);
+                x[u] = load(a.x, tb + u);
+                c[u] = load(a.c, tb + u);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (tb + u >= t1) {
+                break;
+            }
+            win[H][0] = b[u].x * x[u].x;
+            win[H][1] = b[u].y * x[u].y;
+            win[H][2] = b[u].z * x[u].z;
+            win[H][3] = b[u].w * x[u].w;
+            float s[4] = {};
+#pragma unroll
+            for (int h = 0; h <= H; ++h) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    s[q] += w[q][h] * win[h][q];
+                }
+            }
+            const float4 y = make_float4(c[u].x * s[0], c[u].y * s[1], c[u].z * s[2], c[u].w * s[3]);
+            __builtin_memcpy(a.y + size_t(tb + u) * C + i, &y, sizeof(y));
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    win[h][q] = win[h + 1][q];
+                }
+            }
+        }
+    }
+}
+
+// the last n_hist samples of (state, b*x); a thread reads all of its channel before it writes
+static __global__ void gated_conv_store(const ggml_cuda_gated_conv_step a, const float * state, const int n_tokens) {
+    constexpr int H = GATED_CONV_HIST;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.channels) {
+        return;
+    }
+    float v[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        const int t = n_tokens - H + h;
+        v[h] = t < 0 ? state[i * H + H + t] : a.b[size_t(t) * a.stride + i] * a.x[size_t(t) * a.stride + i];
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        a.state[i * H + h] = v[h];
+    }
+}
+
+void ggml_cuda_op_gated_conv_batch(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_conv_step & args, const float * state, const int n_tokens) {
+    GGML_ASSERT(args.n_hist == GATED_CONV_HIST && args.channels % 4 == 0);
+    const ggml_cuda_kernel_launch_params params(
+        dim3((args.channels / 4 + 127) / 128, (n_tokens + GATED_CONV_CHUNK - 1) / GATED_CONV_CHUNK), dim3(128), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gated_conv_batch, params, args, state, n_tokens);
+    const ggml_cuda_kernel_launch_params store(dim3((args.channels + 127) / 128), dim3(128), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gated_conv_store, store, args, state, n_tokens);
+}

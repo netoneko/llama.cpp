@@ -562,6 +562,20 @@ __device__ __forceinline__ void mm_unpack(const MmRaw<true> &raw, int row, H8 *l
     }
 }
 
+// v, or as much of it as is left of the column
+__device__ __forceinline__ void mm_store(float *dst, F4 v, int left) {
+    if (left >= 4) {
+        __builtin_memcpy(dst, &v, sizeof(v));
+        return;
+    }
+    #pragma unroll
+    for (int e = 0; e < 3; ++e) {
+        if (e < left) {
+            dst[e] = v[e];
+        }
+    }
+}
+
 __global__ void mm_half(const float *__restrict__ x, H8 *__restrict__ xh, size_t n8) {
 #ifdef MV_HAVE_FDOT2
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -574,19 +588,23 @@ __global__ void mm_half(const float *__restrict__ x, H8 *__restrict__ xh, size_t
 #endif // MV_HAVE_FDOT2
 }
 
-template<bool Q6>
-__global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict__ weights, const H8 *__restrict__ x,
-                                                      float *__restrict__ y, int k, int rows, int cols) {
+// Gated: lines 0-127 of a tile are rows of the gate, 128-255 the same rows of `weights` (up), and y gets
+// SiLU(gate x) * (up x). The two products are never written: at 512 columns they are 31 MB of an LFM3 FFN.
+template<bool Q6, bool Gated>
+__global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict__ weights, const uint8_t *__restrict__ gate,
+                                                      const H8 *__restrict__ x, float *__restrict__ y, int k, int rows, int cols) {
 #ifdef MV_HAVE_FDOT2
     __shared__ H8 a_lds[mm_rows * mm_k / 8];
     __shared__ H8 b_lds[mm_cols * mm_k / 8];
 
     const int t      = threadIdx.x;
     const int lane   = t % 32;
-    const int row0   = int(blockIdx.x) * mm_rows;
+    constexpr int tile_rows_out = Gated ? mm_rows / 2 : mm_rows;
+    const int row0   = int(blockIdx.x) * tile_rows_out;
     const int col0   = int(blockIdx.y) * mm_cols;
-    const int row    = row0 + t;
-    const int wrow0  = 32 * (t / 32);
+    const int row    = row0 + t % tile_rows_out;
+    const int wrow0  = 32 * (t / 32); // in lines of the tile
+    const uint8_t *w = Gated && t < mm_rows / 2 ? gate : weights;
     const int blocks = k / block_k;
     const int bytes  = Q6 ? q6_bytes : q4_bytes;
 
@@ -604,7 +622,7 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
     };
     const auto load_w = [&](int k0) {
         if (row < rows) {
-            mm_load(weights + (size_t(row) * blocks + k0 / block_k) * bytes, raw);
+            mm_load(w + (size_t(row) * blocks + k0 / block_k) * bytes, raw);
         }
     };
 
@@ -636,7 +654,7 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
         }
         lds_barrier();
 
-        if (row0 + wrow0 < rows) {
+        if (row0 + wrow0 % tile_rows_out < rows) {
             #pragma unroll 1
             for (int c = 0; c < mm_k / 16; ++c) {
                 H16 a[2];
@@ -667,7 +685,8 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
     // the write-back took as long as the product, so 16 columns at a time go through LDS and out as whole lines.
     float *out = reinterpret_cast<float *>(a_lds);
     static_assert(sizeof(a_lds) >= 16 * mm_rows * sizeof(float));
-    #pragma unroll 1
+    // unrolled: a run-time index into acc would put all of it in private memory
+    #pragma unroll
     for (int j = 0; j < mm_cols / 16; ++j) {
         if (col0 + 16 * j >= cols) {
             break;
@@ -680,6 +699,26 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
             }
         }
         lds_barrier();
+        if constexpr (Gated) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int c = 8 * i + t / 32;
+                const int r = 4 * (t % 32);
+                if (col0 + 16 * j + c >= cols) {
+                    continue;
+                }
+                const F4 g = *reinterpret_cast<const F4 *>(out + c * mm_rows + r);
+                const F4 u = *reinterpret_cast<const F4 *>(out + c * mm_rows + mm_rows / 2 + r);
+                F4 v;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    v[e] = g[e] / (1.0f + __builtin_expf(-g[e])) * u[e];
+                }
+                mm_store(y + size_t(col0 + 16 * j + c) * rows + row0 + r, v, rows - row0 - r);
+            }
+            lds_barrier();
+            continue;
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             // 1024 consecutive bytes a column an instruction
@@ -689,17 +728,7 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
                 continue;
             }
             const F4 v = *reinterpret_cast<const F4 *>(out + c * mm_rows + r);
-            float *dst = y + size_t(col0 + 16 * j + c) * rows + row0 + r;
-            if (row0 + r + 4 <= rows) {
-                __builtin_memcpy(dst, &v, sizeof(v));
-            } else {
-                #pragma unroll
-                for (int e = 0; e < 3; ++e) {
-                    if (row0 + r + e < rows) {
-                        dst[e] = v[e];
-                    }
-                }
-            }
+            mm_store(y + size_t(col0 + 16 * j + c) * rows + row0 + r, v, rows - row0 - r);
         }
         lds_barrier();
     }
@@ -874,45 +903,131 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return true;
 }
 
-bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+// The FP16 form of the last activation a context converted. Q, K, V and the attention gate read one tensor, and a
+// tensor does not change between its consumers in one graph, so it is converted once. A new graph starts empty.
+struct half_slot {
+    const ggml_tensor * src  = nullptr;
+    H8                * data = nullptr;
+    size_t              n8   = 0;
+};
+static std::mutex                                             half_mutex;
+static std::map<const ggml_backend_cuda_context *, half_slot> half_slots;
+
+void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    const auto it = half_slots.find(ctx);
+    if (it != half_slots.end()) {
+        it->second.src = nullptr;
+    }
+}
+
+void ggml_cuda_rdna35_free(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    const auto it = half_slots.find(ctx);
+    if (it != half_slots.end()) {
+        CUDA_CHECK(cudaFree(it->second.data));
+        half_slots.erase(it);
+    }
+}
+
+static const H8 * half_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    half_slot & slot = half_slots[&ctx];
+    if (slot.src == src1) {
+        return slot.data;
+    }
+    const size_t n8 = size_t(ggml_nelements(src1)) / 8;
+    if (slot.n8 < n8) {
+        if (slot.data) {
+            CUDA_CHECK(cudaFree(slot.data)); // waits for the queue
+        }
+        slot = {};
+        CUDA_CHECK(cudaMalloc((void **) &slot.data, n8 * sizeof(H8)));
+        slot.n8 = n8;
+    }
+    const ggml_cuda_kernel_launch_params params(dim3(std::min<size_t>((n8 + 255) / 256, 1024)), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(mm_half, params, static_cast<const float *>(src1->data), slot.data, n8);
+    slot.src = src1;
+    return slot.data;
+}
+
+static bool mmq_rdna35_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_RDNA35_MMQ");
         return env == nullptr || atoi(env) != 0;
     }();
     const auto aligned = [](const void * p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
-    const int64_t k    = src0->ne[0];
-    const int64_t rows = src0->ne[1];
-    const int64_t cols = src1->ne[1];
-    if (!enabled || !rdna35_enabled() || ids || fusion || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) ||
+    if (!enabled || !rdna35_enabled() || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) ||
         !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || src1->type != GGML_TYPE_F32 || !ggml_is_matrix(src1) ||
-        !ggml_is_contiguous(src1) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || src1->ne[0] != k ||
-        rows > INT32_MAX - mm_rows || cols > INT32_MAX - mm_cols || !aligned(src0->data) || !aligned(src1->data)) {
+        !ggml_is_contiguous(src1) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || src1->ne[0] != src0->ne[0] ||
+        src0->ne[1] > INT32_MAX - mm_rows || src1->ne[1] > INT32_MAX - mm_cols || !aligned(src0->data) || !aligned(src1->data)) {
         return false;
     }
     const auto * x0 = static_cast<const char *>(src1->data);
     const auto * y0 = static_cast<const char *>(dst->data);
-    if (x0 < y0 + ggml_nbytes(dst) && y0 < x0 + ggml_nbytes(src1)) {
-        return false;
-    }
-    const size_t n8 = size_t(k) * cols / 8;
-    ggml_cuda_pool_alloc<H8> half(ctx.pool(), n8);
-    const ggml_cuda_kernel_launch_params half_params(dim3(std::min<size_t>((n8 + 255) / 256, 1024)), dim3(256), 0, ctx.stream());
-    ggml_cuda_kernel_launch(mm_half, half_params, static_cast<const float *>(src1->data), half.get(), n8);
+    return !(x0 < y0 + ggml_nbytes(dst) && y0 < x0 + ggml_nbytes(src1));
+}
 
-    const ggml_cuda_kernel_launch_params params(dim3((rows + mm_rows - 1) / mm_rows, (cols + mm_cols - 1) / mm_cols),
+static void launch_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * gate,
+                              const ggml_tensor * src1, ggml_tensor * dst) {
+    const int  k = src0->ne[0], rows = src0->ne[1], cols = src1->ne[1];
+    const H8 * x = half_activation(ctx, src1);
+    const int  tile = gate ? mm_rows / 2 : mm_rows;
+    const ggml_cuda_kernel_launch_params params(dim3((rows + tile - 1) / tile, (cols + mm_cols - 1) / mm_cols),
         dim3(mm_threads), 0, ctx.stream());
     const auto * w = static_cast<const uint8_t *>(src0->data);
+    const auto * g = gate ? static_cast<const uint8_t *>(gate->data) : nullptr;
     auto       * y = static_cast<float *>(dst->data);
-    if (src0->type == GGML_TYPE_Q6_K) {
-        ggml_cuda_kernel_launch(mm_wmma<true>,  params, w, half.get(), y, int(k), int(rows), int(cols));
+    const bool  q6 = src0->type == GGML_TYPE_Q6_K;
+    if (gate) {
+        if (q6) {
+            ggml_cuda_kernel_launch(mm_wmma<true,  true>, params, w, g, x, y, k, rows, cols);
+        } else {
+            ggml_cuda_kernel_launch(mm_wmma<false, true>, params, w, g, x, y, k, rows, cols);
+        }
+    } else if (q6) {
+        ggml_cuda_kernel_launch(mm_wmma<true,  false>, params, w, g, x, y, k, rows, cols);
     } else {
-        ggml_cuda_kernel_launch(mm_wmma<false>, params, w, half.get(), y, int(k), int(rows), int(cols));
+        ggml_cuda_kernel_launch(mm_wmma<false, false>, params, w, g, x, y, k, rows, cols);
     }
+}
+
+bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (ids || fusion || !mmq_rdna35_supported(src0, src1, dst)) {
+        return false;
+    }
+    launch_mmq_rdna35(ctx, src0, nullptr, src1, dst);
+    return true;
+}
+
+bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_RDNA35_MMQ_GATE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const ggml_tensor * src0 = up->src[0];
+    const ggml_tensor * src1 = up->src[1];
+    // below this ggml has kernels of its own for the pair
+    constexpr int64_t min_cols = 25;
+    if (!enabled || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || gate->src[1] != src1 || src1->ne[1] < min_cols ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0) ||
+        gate->src[0]->type != src0->type || !ggml_are_same_shape(gate->src[0], src0) || !ggml_is_contiguous(gate->src[0]) ||
+        reinterpret_cast<uintptr_t>(gate->src[0]->data) % 16 != 0 || !ggml_are_same_shape(glu, up) || !mmq_rdna35_supported(src0, src1, glu)) {
+        return false;
+    }
+    launch_mmq_rdna35(ctx, src0, gate->src[0], src1, glu);
     return true;
 }
 
 #else
+
+void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context *) {}
+void ggml_cuda_rdna35_free(const ggml_backend_cuda_context *) {}
+
+bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
 
 bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
                           ggml_tensor *, const ggml_cuda_mm_fusion_args_host *) {

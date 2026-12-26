@@ -90,6 +90,7 @@
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -286,6 +287,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
+#ifdef GGML_HIP_NO_HIPBLAS
+    // Akuma's build has one purpose. Without this a GPU held by another process, or not brought up after boot, means
+    // the same run on the CPU and numbers that pass for the GPU's.
+    if ((err != cudaSuccess || info.physical_device_count == 0) && getenv("GGML_HIP_ALLOW_CPU") == nullptr) {
+        fprintf(stderr, "ggml-hip: no usable GPU (%s): held by another process, or not brought up (gpu psp ring; gpu psp load; gpu queue; "
+            "gpu gart). GGML_HIP_ALLOW_CPU=1 runs on the CPU instead.\n", err != cudaSuccess ? cudaGetErrorString(err) : "0 devices");
+        fflush(stderr);
+        _exit(78); // EX_CONFIG
+    }
+#endif // GGML_HIP_NO_HIPBLAS
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
         return info;
@@ -2396,6 +2407,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_rdna35_free(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -2973,6 +2985,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_rdna35_graph_begin(cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

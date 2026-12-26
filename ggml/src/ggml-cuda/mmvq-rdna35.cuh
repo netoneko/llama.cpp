@@ -17,3 +17,10 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 // The same for a batch of columns (Q4_K and Q6_K, one matrix on each side). GGML_HIP_RDNA35_MMQ=0 disables it.
 bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
     const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
+
+// gate/up/SWIGLU for a batch of columns, the products in between never written. False if it does not fit.
+bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+
+// The FP16 activation shared between the consumers of a tensor: call at the start of each graph and when the context goes.
+void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx);
+void ggml_cuda_rdna35_free(const ggml_backend_cuda_context * ctx);
