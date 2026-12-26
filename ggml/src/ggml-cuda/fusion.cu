@@ -1680,6 +1680,106 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     return n_cast + n - 1;
 }
 
+// one token of LFM's gated short convolution (build_lfm_shortconv):
+// MUL(b, x) -> CONCAT(state, bx^T) -> the store (CPY of all but the first sample) -> SSM_CONV -> MUL(c, conv)
+static int ggml_cuda_try_fuse_gated_conv_step(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GATED_CONV");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || cgraph->nodes[i]->op != GGML_OP_MUL) {
+        return 0;
+    }
+    static constexpr ggml_op steps[] = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_MUL };
+    int at[4];
+    int j = i;
+    for (int k = 0; k < 4; ++k) {
+        do {
+            if (++j >= cgraph->n_nodes || j > i + 12) {
+                return 0;
+            }
+        } while (ggml_op_is_empty(cgraph->nodes[j]->op));
+        if (cgraph->nodes[j]->op != steps[k]) {
+            return 0;
+        }
+        at[k] = j;
+    }
+    const ggml_tensor * bx    = cgraph->nodes[i];
+    const ggml_tensor * cat   = cgraph->nodes[at[0]];
+    const ggml_tensor * store = cgraph->nodes[at[1]];
+    const ggml_tensor * conv  = cgraph->nodes[at[2]];
+    const ggml_tensor * out   = cgraph->nodes[at[3]];
+
+    const ggml_tensor * state = cat->src[0];
+    const ggml_tensor * bxt   = cat->src[1];
+    const ggml_tensor * tail  = store->src[0];
+    const ggml_tensor * w     = conv->src[1];
+    const ggml_tensor * b     = bx->src[0];
+    const ggml_tensor * x     = bx->src[1];
+    const ggml_tensor * c     = out->src[0];
+    if (ggml_get_op_params_i32(cat, 0) != 0 || bxt->op != GGML_OP_TRANSPOSE || bxt->src[0] != bx || tail->op != GGML_OP_VIEW ||
+        tail->src[0] != cat || conv->src[0] != cat || out->src[1] != conv) {
+        return 0;
+    }
+
+    const int64_t n_hist = state->ne[0];
+    const int64_t C      = ggml_nelements(bx);
+    for (const ggml_tensor * t : { b, x, c, bx, conv, out, state, w, store, cat, tail }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { b, x, c, conv, out }) {
+        if (ggml_nelements(t) != C || t->ne[0] != C) {
+            return 0;
+        }
+    }
+    if (C > INT32_MAX - 128 || bx->ne[0] != C || n_hist < 1 || n_hist > 64 || ggml_nelements(state) != n_hist*C || state->ne[1] != C || !ggml_is_contiguous(state) ||
+        w->ne[0] != n_hist + 1 || w->ne[1] != C || ggml_nelements(w) != (n_hist + 1)*C || !ggml_is_contiguous(w) ||
+        tail->ne[0] != n_hist || tail->ne[1] != C || ggml_nelements(tail) != n_hist*C || tail->nb[1] != cat->nb[1] ||
+        tail->view_offs != sizeof(float) || ggml_nelements(store) != n_hist*C || !ggml_is_contiguous(store) || store->data != state->data) {
+        return 0;
+    }
+
+    // nothing else may read what is no longer written, the views between are part of the group
+    int     idxs[16];
+    ggml_op ops[16];
+    int     n = 0;
+    for (int k = i; k <= at[3]; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t == tail || t == bxt || !ggml_op_is_empty(t->op)) {
+            idxs[n]  = k;
+            ops[n++] = t->op;
+        }
+    }
+    const int outs[] = { at[1], at[3] };
+    if (n != 7 || !ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outs, 2)) {
+        return 0;
+    }
+
+    // a thread reads its channel before it writes it, so an operand may be the output itself but not a shifted part of it
+    for (const ggml_tensor * t : { b, x, c }) {
+        if ((t->data != out->data && ggml_cuda_tensors_overlap(out, t)) || ggml_cuda_tensors_overlap(store, t)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(out, w) || ggml_cuda_tensors_overlap(out, store) || ggml_cuda_tensors_overlap(store, w)) {
+        return 0;
+    }
+
+    ggml_cuda_gated_conv_step args;
+    args.b        = (const float *) b->data;
+    args.x        = (const float *) x->data;
+    args.c        = (const float *) c->data;
+    args.w        = (const float *) w->data;
+    args.state    = (float *) store->data;
+    args.y        = (float *) out->data;
+    args.n_hist   = n_hist;
+    args.channels = C;
+    ggml_cuda_op_gated_conv_step(*cuda_ctx, args);
+    return at[3] - i;
+}
+
 static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
     while (t->view_src) {
         t = t->view_src;
@@ -2183,6 +2283,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        if (int n = ggml_cuda_try_fuse_gated_conv_step(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

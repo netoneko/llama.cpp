@@ -324,3 +324,29 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         default: GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+static __global__ void gated_conv_step(const ggml_cuda_gated_conv_step a) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.channels) {
+        return;
+    }
+    const float * w = a.w + i * (a.n_hist + 1);
+    float       * s = a.state + i * a.n_hist;
+
+    const float v = a.b[i] * a.x[i];
+    const float c = a.c[i];
+
+    float sum  = w[0] * s[0];
+    for (int h = 1; h < a.n_hist; ++h) {
+        const float sh = s[h];
+        sum += w[h] * sh;
+        s[h - 1] = sh;
+    }
+    s[a.n_hist - 1] = v;
+    a.y[i] = c * (sum + w[a.n_hist] * v);
+}
+
+void ggml_cuda_op_gated_conv_step(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_conv_step & args) {
+    const ggml_cuda_kernel_launch_params params(dim3((args.channels + 127) / 128), dim3(128), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gated_conv_step, params, args);
+}

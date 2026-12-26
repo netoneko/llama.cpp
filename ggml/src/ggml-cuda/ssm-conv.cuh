@@ -25,3 +25,17 @@ struct ggml_cuda_ssm_conv_state {
 
 template <typename T>
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state<T> & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
+
+// One token of LFM's gated short convolution, a thread per channel:
+//   v = b*x;  y = c*(sum of w[h]*state[h] over the history + w[n_hist]*v);  the history moves up by one and takes v.
+struct ggml_cuda_gated_conv_step {
+    const float * b;
+    const float * x;
+    const float * c;
+    const float * w;     // [n_hist + 1, channels]
+    float       * state; // [n_hist, channels], read and written in place
+    float       * y;
+    int           n_hist;
+    int           channels;
+};
+void ggml_cuda_op_gated_conv_step(ggml_backend_cuda_context & ctx, const ggml_cuda_gated_conv_step & args);
