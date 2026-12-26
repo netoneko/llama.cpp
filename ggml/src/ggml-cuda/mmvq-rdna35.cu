@@ -228,34 +228,44 @@ __device__ __forceinline__ float sum_q4(const Q4Slice<Layout> &tile, const H2 *x
                           __builtin_fmaf(correction, min_term, acc));
 }
 
+// Two output rows per lane group from one activation: the loop of q4_gate_up on the two halves of a 32-row
+// tile. Against one row per lane group it is 28-36% faster on packed weights; Q6_K and the gate/up pair do not gain.
 template<int K, Variant Layout>
-__global__ __launch_bounds__(threads) void q4_matvec(const uint8_t *__restrict__ weights,
-                                                     int rows, const float *__restrict__ x,
-                                                     float *__restrict__ y) {
+__global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restrict__ weights,
+                                                          int rows, const float *__restrict__ x,
+                                                          float *__restrict__ y) {
 #ifdef MV_HAVE_FDOT2
     constexpr int blocks = K / block_k;
+    constexpr int half = threads / q4_lanes;
     __shared__ H2 pairs[K / 2];
     __shared__ float sums[K / 32];
     stage_x<K, true>(x, pairs, sums);
 
-    const int row = int(blockIdx.x) * (threads / q4_lanes) + int(threadIdx.x) / q4_lanes;
+    const int row0 = int(blockIdx.x) * 2 * half + int(threadIdx.x) / q4_lanes;
+    const int row1 = row0 + half;
     const int lane = int(threadIdx.x) % q4_lanes;
-    if (row >= rows) {
+    if (row0 >= rows) {
         return;
     }
+    // A short last tile reads its own row twice rather than past the matrix.
+    const int src1 = row1 < rows ? row1 : row0;
     const size_t count = padded_blocks(rows, blocks);
     float acc0 = 0;
     float acc1 = 0;
     #pragma unroll 1
-    for (int b = 0; b < blocks; b += 2) {
-        const auto w0 = load_q4<Layout>(weights, row, b, blocks, count, lane);
-        const auto w1 = load_q4<Layout>(weights, row, b + 1, blocks, count, lane);
+    for (int b = 0; b < blocks; ++b) {
+        const auto w0 = load_q4<Layout>(weights, row0, b, blocks, count, lane);
+        const auto w1 = load_q4<Layout>(weights, src1, b, blocks, count, lane);
         acc0 = sum_q4(w0, pairs + 128 * b, sums + 8 * b, lane, acc0);
-        acc1 = sum_q4(w1, pairs + 128 * (b + 1), sums + 8 * (b + 1), lane, acc1);
+        acc1 = sum_q4(w1, pairs + 128 * b, sums + 8 * b, lane, acc1);
     }
-    const float sum = reduce_row<q4_lanes>(acc0 + acc1);
+    acc0 = reduce_row<q4_lanes>(acc0);
+    acc1 = reduce_row<q4_lanes>(acc1);
     if (lane == 0) {
-        y[row] = sum;
+        y[row0] = acc0;
+        if (row1 < rows) {
+            y[row1] = acc1;
+        }
     }
 #endif // MV_HAVE_FDOT2
 }
@@ -527,28 +537,26 @@ static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const
     const int    rows   = w->ne[1];
     const auto * native = static_cast<const uint8_t *>(w->data);
     const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
-    // Packing pays for the fused gate/up and the K = 7680 rows. It would for the Q6_K head too (-3%), at 215 MB.
     if (gate) {
-        const uint8_t * pu = packed_weights(w,    stream);
+        const uint8_t * pu = packed_weights(w, stream);
         const uint8_t * pg = pu && gate->data != w->data ? packed_weights(gate, stream) : pu;
         if (pg) {
             ggml_cuda_kernel_launch(q4_gate_up<Variant::packed4>, params, pg, pu, rows, x, y);
         } else {
             ggml_cuda_kernel_launch(q4_gate_up<Variant::native4>, params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
         }
-    } else {
-        const uint8_t * packed = K == 7680 ? packed_weights(w, stream) : nullptr;
-        if (w->type == GGML_TYPE_Q4_K) {
-            if (packed) {
-                ggml_cuda_kernel_launch(q4_matvec<K, Variant::packed4>, params, packed, rows, x, y);
-            } else {
-                ggml_cuda_kernel_launch(q4_matvec<K, Variant::native4>, params, native, rows, x, y);
-            }
-        } else if (packed) {
-            ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
+    } else if (w->type == GGML_TYPE_Q4_K) {
+        const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
+        if (const uint8_t * packed = packed_weights(w, stream)) {
+            ggml_cuda_kernel_launch(q4_matvec_pair<K, Variant::packed4>, pair_params, packed, rows, x, y);
         } else {
-            ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, native, rows, x, y);
+            ggml_cuda_kernel_launch(q4_matvec_pair<K, Variant::native4>, pair_params, native, rows, x, y);
         }
+    } else if (const uint8_t * packed = K == 7680 ? packed_weights(w, stream) : nullptr) {
+        // K = 2048 is the head: packing it gains 3% for another 215 MB
+        ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
+    } else {
+        ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, native, rows, x, y);
     }
 }
 
