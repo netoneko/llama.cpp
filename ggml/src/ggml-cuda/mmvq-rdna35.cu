@@ -9,6 +9,7 @@
 
 #include "common-launch.cuh"
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -450,6 +451,261 @@ __global__ void repack_blocks(const uint8_t *__restrict__ src, uint8_t *__restri
     }
 }
 
+// Batched mat-mul: weights and activations as FP16 in LDS, V_WMMA_F32_16X16X16_F16 between them.
+//
+// ggml's MMQ multiplies in int8 and has to convert, scale and offset every 32 weights, which costs as much as the
+// matrix instructions. Here the scales go into the weights when a tile is unpacked, and nothing is left but WMMA. A
+// tile is 256 rows x 64 columns x 64 of K: every tile reads all of its activations and weights again, and at 512
+// columns the activations are most of the traffic, so tiles are tall and the activations FP16 from the start.
+using H8  = _Float16 __attribute__((ext_vector_type(8)));
+using H16 = _Float16 __attribute__((ext_vector_type(16)));
+using F8  = float    __attribute__((ext_vector_type(8)));
+
+constexpr int mm_rows    = 256;
+constexpr int mm_cols    = 64;
+constexpr int mm_k       = 64;
+constexpr int mm_threads = 256;
+
+// A side of the product in LDS: 16 lines (rows or columns) x 16 of K a WMMA operand, in two halves of 8. The 16
+// lanes that read a half touch 256 consecutive bytes, so the LDS banks do not collide.
+__device__ __forceinline__ int mm_slot(int line, int chunk, int half) {
+    return ((line / 16) * (mm_k / 16) + chunk) * 32 + 16 * half + line % 16;
+}
+
+__device__ __forceinline__ H8 mm_scaled(uint32_t w0, uint32_t w1, H2 scale, H2 offset, bool q6) {
+    const H2 v0 = q6 ? unpack_pair<32, 0>(w0) : unpack_pair<0, 0>(w0);
+    const H2 v1 = q6 ? unpack_pair<32, 2>(w0) : unpack_pair<0, 2>(w0);
+    const H2 v2 = q6 ? unpack_pair<32, 0>(w1) : unpack_pair<0, 0>(w1);
+    const H2 v3 = q6 ? unpack_pair<32, 2>(w1) : unpack_pair<0, 2>(w1);
+    const H2 r0 = v0 * scale + offset;
+    const H2 r1 = v1 * scale + offset;
+    const H2 r2 = v2 * scale + offset;
+    const H2 r3 = v3 * scale + offset;
+    return {r0[0], r0[1], r1[0], r1[1], r2[0], r2[1], r3[0], r3[1]};
+}
+
+// One superblock of one row, held by one thread for the four steps that unpack it. Loading a quarter at a time would
+// fetch each of its lines, and the header, from memory again.
+template<bool Q6>
+struct MmRaw {
+    U4       q[8];
+    U4       hi[Q6 ? 4 : 1]; // Q6_K: the upper bits, Q4_K: the header
+    U4       scales;
+    uint16_t d;
+};
+
+template<bool Q6>
+__device__ __forceinline__ void mm_load(const uint8_t *block, MmRaw<Q6> &raw) {
+    constexpr int align = Q6 ? 2 : 16;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        raw.q[c] = read<U4, align>(block + (Q6 ? 0 : q4_qs) + 16 * c);
+    }
+    if constexpr (Q6) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            raw.hi[c] = read<U4, 2>(block + q6_qh + 16 * c);
+        }
+        raw.scales = read<U4, 2>(block + q6_scales);
+        raw.d      = read<uint16_t, 2>(block + q6_d);
+    } else {
+        raw.hi[0] = read<U4, 16>(block);
+    }
+}
+
+template<int quarter>
+__device__ __forceinline__ void mm_unpack(const MmRaw<false> &raw, int row, H8 *lds) {
+    const U4    h    = raw.hi[0];
+    const float d    = fp16_bits(uint16_t(h[0]));
+    const float dmin = fp16_bits(uint16_t(h[0] >> 16));
+    uint32_t sc = h[1] & 0x3f3f3f3fu;
+    uint32_t mn = h[2] & 0x3f3f3f3fu;
+    if (quarter / 2) {
+        sc = ((h[1] >> 2) & 0x30303030u) | (h[3] & 0x0f0f0f0fu);
+        mn = ((h[2] >> 2) & 0x30303030u) | ((h[3] >> 4) & 0x0f0f0f0fu);
+    }
+    sc >>= 16 * (quarter % 2);
+    mn >>= 16 * (quarter % 2);
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const _Float16 s = _Float16(d * float(uint8_t(sc >> (8 * g))));
+        const _Float16 m = _Float16(-dmin * float(uint8_t(mn >> (8 * g))));
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                lds[mm_slot(row, 2 * g + c, e)] = mm_scaled((raw.q[2 * quarter + c][2 * e] >> (4 * g)) & 0x0f0f0f0fu,
+                    (raw.q[2 * quarter + c][2 * e + 1] >> (4 * g)) & 0x0f0f0f0fu, H2{s, s}, H2{m, m}, false);
+            }
+        }
+    }
+}
+
+template<int quarter>
+__device__ __forceinline__ void mm_unpack(const MmRaw<true> &raw, int row, H8 *lds) {
+    constexpr int p = quarter % 2, half = quarter / 2;
+    const float d = fp16_bits(raw.d);
+    #pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int g = 2 * p + e;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const _Float16 s = _Float16(d * float(static_cast<int8_t>(uint8_t(raw.scales[quarter] >> (8 * (2 * e + c))))));
+            const auto join = [&](int i) {
+                return ((raw.q[4 * half + 2 * e + c][i] >> (4 * p)) & 0x0f0f0f0fu) | (((raw.hi[2 * half + c][i] >> (2 * g)) & 0x03030303u) << 4);
+            };
+            #pragma unroll
+            for (int o = 0; o < 2; ++o) {
+                lds[mm_slot(row, 2 * e + c, o)] = mm_scaled(join(2 * o), join(2 * o + 1), H2{s, s}, H2{_Float16(0), _Float16(0)}, true);
+            }
+        }
+    }
+}
+
+__global__ void mm_half(const float *__restrict__ x, H8 *__restrict__ xh, size_t n8) {
+#ifdef MV_HAVE_FDOT2
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    #pragma unroll 1
+    for (; i < n8; i += size_t(gridDim.x) * blockDim.x) {
+        const F4 u = read<F4, 16>(x + 8 * i), v = read<F4, 16>(x + 8 * i + 4);
+        xh[i] = {_Float16(u[0]), _Float16(u[1]), _Float16(u[2]), _Float16(u[3]),
+                 _Float16(v[0]), _Float16(v[1]), _Float16(v[2]), _Float16(v[3])};
+    }
+#endif // MV_HAVE_FDOT2
+}
+
+template<bool Q6>
+__global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict__ weights, const H8 *__restrict__ x,
+                                                      float *__restrict__ y, int k, int rows, int cols) {
+#ifdef MV_HAVE_FDOT2
+    __shared__ H8 a_lds[mm_rows * mm_k / 8];
+    __shared__ H8 b_lds[mm_cols * mm_k / 8];
+
+    const int t      = threadIdx.x;
+    const int lane   = t % 32;
+    const int row0   = int(blockIdx.x) * mm_rows;
+    const int col0   = int(blockIdx.y) * mm_cols;
+    const int row    = row0 + t;
+    const int wrow0  = 32 * (t / 32);
+    const int blocks = k / block_k;
+    const int bytes  = Q6 ? q6_bytes : q4_bytes;
+
+    H8        f[2];
+    MmRaw<Q6> raw;
+    // 128 consecutive bytes a column an instruction
+    const int fcol = col0 + t / 8;
+    const auto load_x = [&](int k0) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (fcol + 32 * i < cols) {
+                f[i] = x[size_t(fcol + 32 * i) * (k / 8) + k0 / 8 + t % 8];
+            }
+        }
+    };
+    const auto load_w = [&](int k0) {
+        if (row < rows) {
+            mm_load(weights + (size_t(row) * blocks + k0 / block_k) * bytes, raw);
+        }
+    };
+
+    F8 acc[2][mm_cols / 16] = {};
+    load_x(0);
+    load_w(0);
+    #pragma unroll 1
+    for (int k0 = 0; k0 < k; k0 += mm_k) {
+        if (row < rows) {
+            switch ((k0 / mm_k) % 4) {
+                case 0:  mm_unpack<0>(raw, t, a_lds); break;
+                case 1:  mm_unpack<1>(raw, t, a_lds); break;
+                case 2:  mm_unpack<2>(raw, t, a_lds); break;
+                default: mm_unpack<3>(raw, t, a_lds); break;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (fcol + 32 * i < cols) {
+                b_lds[mm_slot(t / 8 + 32 * i, (t % 8) / 2, t % 2)] = f[i];
+            }
+        }
+        // the next step's loads run under this step's matrix instructions
+        if (k0 + mm_k < k) {
+            load_x(k0 + mm_k);
+            if ((k0 + mm_k) % block_k == 0) {
+                load_w(k0 + mm_k);
+            }
+        }
+        lds_barrier();
+
+        if (row0 + wrow0 < rows) {
+            #pragma unroll 1
+            for (int c = 0; c < mm_k / 16; ++c) {
+                H16 a[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    a[i].lo = a_lds[mm_slot(wrow0 + 16 * i + lane % 16, c, 0)];
+                    a[i].hi = a_lds[mm_slot(wrow0 + 16 * i + lane % 16, c, 1)];
+                }
+                #pragma unroll
+                for (int j = 0; j < mm_cols / 16; ++j) {
+                    if (col0 + 16 * j >= cols) {
+                        break;
+                    }
+                    H16 b;
+                    b.lo = b_lds[mm_slot(16 * j + lane % 16, c, 0)];
+                    b.hi = b_lds[mm_slot(16 * j + lane % 16, c, 1)];
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b, acc[i][j]);
+                    }
+                }
+            }
+        }
+        lds_barrier();
+    }
+
+    // A lane holds every other row of one column. Written like that, each result is its own masked write to memory and
+    // the write-back took as long as the product, so 16 columns at a time go through LDS and out as whole lines.
+    float *out = reinterpret_cast<float *>(a_lds);
+    static_assert(sizeof(a_lds) >= 16 * mm_rows * sizeof(float));
+    #pragma unroll 1
+    for (int j = 0; j < mm_cols / 16; ++j) {
+        if (col0 + 16 * j >= cols) {
+            break;
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                out[(lane % 16) * mm_rows + wrow0 + 16 * i + 2 * l + lane / 16] = acc[i][j][l];
+            }
+        }
+        lds_barrier();
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            // 1024 consecutive bytes a column an instruction
+            const int c = 4 * i + t / 64;
+            const int r = 4 * (t % 64);
+            if (col0 + 16 * j + c >= cols) {
+                continue;
+            }
+            const F4 v = *reinterpret_cast<const F4 *>(out + c * mm_rows + r);
+            float *dst = y + size_t(col0 + 16 * j + c) * rows + row0 + r;
+            if (row0 + r + 4 <= rows) {
+                __builtin_memcpy(dst, &v, sizeof(v));
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 3; ++e) {
+                    if (row0 + r + e < rows) {
+                        dst[e] = v[e];
+                    }
+                }
+            }
+        }
+        lds_barrier();
+    }
+#endif // MV_HAVE_FDOT2
+}
+
 } // namespace
 
 // Packed copies of weights by address. The native tensor stays: MMQ, GET_ROWS and the CPU read it.
@@ -618,7 +874,50 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return true;
 }
 
+bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_RDNA35_MMQ");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const auto aligned = [](const void * p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    const int64_t k    = src0->ne[0];
+    const int64_t rows = src0->ne[1];
+    const int64_t cols = src1->ne[1];
+    if (!enabled || !rdna35_enabled() || ids || fusion || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) ||
+        !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || src1->type != GGML_TYPE_F32 || !ggml_is_matrix(src1) ||
+        !ggml_is_contiguous(src1) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || src1->ne[0] != k ||
+        rows > INT32_MAX - mm_rows || cols > INT32_MAX - mm_cols || !aligned(src0->data) || !aligned(src1->data)) {
+        return false;
+    }
+    const auto * x0 = static_cast<const char *>(src1->data);
+    const auto * y0 = static_cast<const char *>(dst->data);
+    if (x0 < y0 + ggml_nbytes(dst) && y0 < x0 + ggml_nbytes(src1)) {
+        return false;
+    }
+    const size_t n8 = size_t(k) * cols / 8;
+    ggml_cuda_pool_alloc<H8> half(ctx.pool(), n8);
+    const ggml_cuda_kernel_launch_params half_params(dim3(std::min<size_t>((n8 + 255) / 256, 1024)), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(mm_half, half_params, static_cast<const float *>(src1->data), half.get(), n8);
+
+    const ggml_cuda_kernel_launch_params params(dim3((rows + mm_rows - 1) / mm_rows, (cols + mm_cols - 1) / mm_cols),
+        dim3(mm_threads), 0, ctx.stream());
+    const auto * w = static_cast<const uint8_t *>(src0->data);
+    auto       * y = static_cast<float *>(dst->data);
+    if (src0->type == GGML_TYPE_Q6_K) {
+        ggml_cuda_kernel_launch(mm_wmma<true>,  params, w, half.get(), y, int(k), int(rows), int(cols));
+    } else {
+        ggml_cuda_kernel_launch(mm_wmma<false>, params, w, half.get(), y, int(k), int(rows), int(cols));
+    }
+    return true;
+}
+
 #else
+
+bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
+                          ggml_tensor *, const ggml_cuda_mm_fusion_args_host *) {
+    return false;
+}
 
 void ggml_cuda_mmvq_rdna35_forget(const void *, size_t) {}
 

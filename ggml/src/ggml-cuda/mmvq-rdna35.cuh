@@ -13,3 +13,7 @@ void ggml_cuda_mmvq_rdna35_forget(const void * data, size_t size);
 // Returns false without launching anything otherwise. GGML_HIP_RDNA35_MMVQ=0 disables it.
 bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
     const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
+
+// The same for a batch of columns (Q4_K and Q6_K, one matrix on each side). GGML_HIP_RDNA35_MMQ=0 disables it.
+bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+    const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
