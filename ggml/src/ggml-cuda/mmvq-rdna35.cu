@@ -34,18 +34,6 @@ constexpr int q6_qh = 128;
 constexpr int q6_scales = 192;
 constexpr int q6_d = 208;
 
-static __host__ __device__ inline size_t tiled_block(int row, int block, int blocks) {
-    return (size_t(row / tile_rows) * blocks + block) * tile_rows + row % tile_rows;
-}
-
-static __host__ __device__ inline size_t padded_blocks(int rows, int blocks) {
-    return (size_t(rows) + tile_rows - 1) / tile_rows * tile_rows * blocks;
-}
-
-static __host__ __device__ inline size_t block_index(bool packed, int row, int block, int blocks) {
-    return packed ? tiled_block(row, block, blocks) : size_t(row) * blocks + block;
-}
-
 using H2 = _Float16 __attribute__((ext_vector_type(2)));
 using F4 = float __attribute__((ext_vector_type(4)));
 using U2 = uint32_t __attribute__((ext_vector_type(2)));
@@ -113,7 +101,12 @@ static __host__ __device__ constexpr int bank_order(int j) {
     return (j & ~0x7c) | ((j & 0x60) >> 2) | ((j & 8) >> 1) | ((j & 4) << 3) | ((j & 16) << 2);
 }
 
-template<int K, bool GroupSums, bool BankOrder = false>
+static __host__ __device__ constexpr int natural_order(int j) {
+    return j;
+}
+
+// The activation as FP16 pairs in LDS, pair j of each block at Order(j), and the sums of each Group weights (0: none)
+template<int K, int Group, int (*Order)(int) = natural_order>
 __device__ __forceinline__ void stage_x(const float *x, H2 *pairs, float *sums) {
     static_assert(K % (4 * threads) == 0);
     constexpr int loads = stage_loads(K / (4 * threads));
@@ -130,16 +123,18 @@ __device__ __forceinline__ void stage_x(const float *x, H2 *pairs, float *sums) 
             const F4 f = fs[i];
             const H2 a = { _Float16(f[0]), _Float16(f[1]) };
             const H2 b = { _Float16(f[2]), _Float16(f[3]) };
-            const int p = BankOrder ? bank_order(2 * j) : 2 * j;
+            const int p = Order(2 * j);
             pairs[p] = a;
             pairs[p + 1] = b;
-            if constexpr (GroupSums) {
+            if constexpr (Group != 0) {
                 float sum = (float(a[0]) + float(a[1])) + (float(b[0]) + float(b[1]));
                 sum += __shfl_xor(sum, 1);
                 sum += __shfl_xor(sum, 2);
-                sum += __shfl_xor(sum, 4);
-                if ((j & 7) == 0) {
-                    sums[j / 8] = sum;
+                if constexpr (Group == 32) {
+                    sum += __shfl_xor(sum, 4);
+                }
+                if (j % (Group / 4) == 0) {
+                    sums[j / (Group / 4)] = sum;
                 }
             }
         }
@@ -219,7 +214,7 @@ __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restr
     constexpr int half = threads / q4_lanes;
     __shared__ H2 pairs[K / 2];
     __shared__ float sums[K / 32];
-    stage_x<K, true>(x, pairs, sums);
+    stage_x<K, 32>(x, pairs, sums);
 
     const int row0 = int(blockIdx.x) * 2 * half + int(threadIdx.x) / q4_lanes;
     const int row1 = row0 + half;
@@ -264,7 +259,7 @@ __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict_
     constexpr int part = threads / q4_lanes;
     __shared__ H2 pairs[k / 2];
     __shared__ float sums[k / 32];
-    stage_x<k, true>(x, pairs, sums);
+    stage_x<k, 32>(x, pairs, sums);
 
     const int row = int(blockIdx.x) * R * part + int(threadIdx.x) / q4_lanes;
     const int lane = int(threadIdx.x) % q4_lanes;
@@ -383,7 +378,7 @@ __global__ __launch_bounds__(threads) void q4_stream_matvec(const uint8_t *__res
     constexpr int blocks = K / block_k;
     __align__(16) __shared__ H2 pairs[K / 2];
     __shared__ float sums[K / 32];
-    stage_x<K, true, true>(x, pairs, sums);
+    stage_x<K, 32, bank_order>(x, pairs, sums);
 
     const int wave = int(blockIdx.x) * (threads / wave_size) + int(threadIdx.x) / wave_size;
     const int in   = int(threadIdx.x) % wave_size / q4_lanes;
@@ -457,37 +452,21 @@ struct Q6Slice {
     uint16_t d;
 };
 
-template<int Lanes, bool Packed>
+template<int Lanes>
 __device__ __forceinline__ Q6Slice<Lanes> load_q6(const uint8_t *weights, int row, int block,
-                                                 int blocks, size_t count, int lane) {
+                                                 int blocks, int lane) {
     constexpr int bytes = 64 / Lanes;
     using Words = typename Q6Slice<Lanes>::Words;
-    const size_t index = block_index(Packed, row, block, blocks);
     const int half = lane / (Lanes / 2);
     const int pos = (lane % (Lanes / 2)) * bytes;
     Q6Slice<Lanes> tile;
 
-    if constexpr (Packed) {
-        const uint8_t *ql = weights + 128 * index + 64 * half + 16 * (pos / 8);
-        if constexpr (Lanes == 8) {
-            const U4 low = read<U4, 16>(ql);
-            tile.ql0 = {low[0], low[1]};
-            tile.ql1 = {low[2], low[3]};
-        } else {
-            tile.ql0 = read<uint32_t, 4>(ql + pos % 8);
-            tile.ql1 = read<uint32_t, 4>(ql + pos % 8 + 8);
-        }
-        tile.qh = read<Words, bytes>(weights + 128 * count + 64 * index + 32 * half + pos);
-        tile.scales = read<U2, 8>(weights + 192 * count + 16 * index + 8 * half);
-        tile.d = read<uint16_t, 2>(weights + 208 * count + 2 * index);
-    } else {
-        const uint8_t *block_ptr = weights + q6_bytes * index;
-        tile.ql0 = read<Words, 2>(block_ptr + 64 * half + pos);
-        tile.ql1 = read<Words, 2>(block_ptr + 64 * half + pos + 32);
-        tile.qh = read<Words, 2>(block_ptr + q6_qh + 32 * half + pos);
-        tile.scales = read<U2, 2>(block_ptr + q6_scales + 8 * half);
-        tile.d = read<uint16_t, 2>(block_ptr + q6_d);
-    }
+    const uint8_t *block_ptr = weights + q6_bytes * (size_t(row) * blocks + block);
+    tile.ql0 = read<Words, 2>(block_ptr + 64 * half + pos);
+    tile.ql1 = read<Words, 2>(block_ptr + 64 * half + pos + 32);
+    tile.qh = read<Words, 2>(block_ptr + q6_qh + 32 * half + pos);
+    tile.scales = read<U2, 2>(block_ptr + q6_scales + 8 * half);
+    tile.d = read<uint16_t, 2>(block_ptr + q6_d);
     return tile;
 }
 
@@ -533,27 +512,26 @@ __device__ __forceinline__ float sum_q6(const Q6Slice<Lanes> &tile, const H2 *x,
     return __builtin_fmaf(fp16_bits(tile.d), dot01 + dot23, acc);
 }
 
-template<int K, int Lanes, bool Packed>
+template<int K, int Lanes>
 __global__ __launch_bounds__(threads) void q6_matvec(const uint8_t *__restrict__ weights,
                                                      int rows, const float *__restrict__ x,
                                                      float *__restrict__ y) {
 #ifdef MV_HAVE_FDOT2
     constexpr int blocks = K / block_k;
     __shared__ H2 pairs[K / 2];
-    stage_x<K, false>(x, pairs, nullptr);
+    stage_x<K, 0>(x, pairs, nullptr);
 
     const int row = int(blockIdx.x) * (threads / Lanes) + int(threadIdx.x) / Lanes;
     const int lane = int(threadIdx.x) % Lanes;
     if (row >= rows) {
         return;
     }
-    const size_t count = padded_blocks(rows, blocks);
     float acc0 = 0;
     float acc1 = 0;
     #pragma unroll 1
     for (int b = 0; b < blocks; b += 2) {
-        const auto w0 = load_q6<Lanes, Packed>(weights, row, b, blocks, count, lane);
-        const auto w1 = load_q6<Lanes, Packed>(weights, row, b + 1, blocks, count, lane);
+        const auto w0 = load_q6<Lanes>(weights, row, b, blocks, lane);
+        const auto w1 = load_q6<Lanes>(weights, row, b + 1, blocks, lane);
         acc0 = sum_q6(w0, pairs + 128 * b, lane, acc0);
         acc1 = sum_q6(w1, pairs + 128 * (b + 1), lane, acc1);
     }
@@ -564,26 +542,145 @@ __global__ __launch_bounds__(threads) void q6_matvec(const uint8_t *__restrict__
 #endif // MV_HAVE_FDOT2
 }
 
-// Q6_K blocks from their native order to the four-row tiled planes of block_index(true, ..), one thread per block.
-__global__ void repack_blocks(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst, int rows, int blocks) {
+// The packed Q6_K layout, again one run of memory per wave: eight rows, first the factors d of all their blocks, then for each block
+// 1536 bytes of weights and 128 of scales. Lane i of a row has weights 32 i .. 32 i + 31, which are whole scale groups.
+constexpr int q6_stream_rows  = 8;
+constexpr int q6_stream_block = q6_stream_rows * (192 + 16);
+
+static __host__ __device__ constexpr size_t q6_stream_factors(int blocks) {
+    return (size_t(blocks) * q6_stream_rows * 2 + 127) / 128 * 128;
+}
+
+static __host__ __device__ constexpr size_t q6_stream_bytes(int blocks) { // per wave
+    return q6_stream_factors(blocks) + size_t(blocks) * q6_stream_block;
+}
+
+// Pair j of a block's activation: each of the eight lanes reads four consecutive pairs at a time, the lanes side by side.
+static __host__ __device__ constexpr int q6_order(int j) {
+    return (j & ~0x7c) | ((j >> 2) & 0x1c) | ((j & 0x0c) << 3);
+}
+
+// Sixteen weights are three words. As FP16 64 + u (u = q + 32) a pair needs its six bits at 4 and at 20. Each word has two pairs, at
+// 0 and 6 of its halves; the four bits left at 12 are the upper bits of pair 6 (word 0) and pair 7 (word 1), and the lower bits
+// of both (word 2).
+constexpr float q6_bias = 96.0f;
+
+template<int Pair>
+__device__ __forceinline__ H2 q6_pair(uint32_t w0, uint32_t w1, uint32_t w2) {
+    uint32_t bits;
+    if constexpr (Pair < 6) {
+        const uint32_t w = Pair < 2 ? w0 : Pair < 4 ? w1 : w2;
+        bits = (Pair % 2 ? w >> 2 : w << 4) & 0x03f003f0u;
+    } else {
+        bits = (((Pair == 6 ? w0 : w1) >> 6) & 0x03c003c0u) | ((w2 >> (Pair == 6 ? 8 : 10)) & 0x00300030u);
+    }
+    return __builtin_bit_cast(H2, bits | 0x54005400u);
+}
+
+__device__ __forceinline__ float q6_sixteen(uint32_t w0, uint32_t w1, uint32_t w2, const H2 *x, float sum) {
+    float acc = -q6_bias * sum;
+    acc = dot_pair(q6_pair<0>(w0, w1, w2), x[0],  acc);
+    acc = dot_pair(q6_pair<1>(w0, w1, w2), x[1],  acc);
+    acc = dot_pair(q6_pair<2>(w0, w1, w2), x[2],  acc);
+    acc = dot_pair(q6_pair<3>(w0, w1, w2), x[3],  acc);
+    acc = dot_pair(q6_pair<4>(w0, w1, w2), x[32], acc);
+    acc = dot_pair(q6_pair<5>(w0, w1, w2), x[33], acc);
+    acc = dot_pair(q6_pair<6>(w0, w1, w2), x[34], acc);
+    acc = dot_pair(q6_pair<7>(w0, w1, w2), x[35], acc);
+    return acc;
+}
+
+template<int K>
+__global__ __launch_bounds__(threads) void q6_stream_matvec(const uint8_t *__restrict__ weights,
+                                                            int rows, const float *__restrict__ x,
+                                                            float *__restrict__ y) {
+#ifdef MV_HAVE_FDOT2
+    constexpr int blocks = K / block_k;
+    __align__(16) __shared__ H2 pairs[K / 2];
+    __shared__ float sums[K / 16];
+    stage_x<K, 16, q6_order>(x, pairs, sums);
+
+    const int wave = int(blockIdx.x) * (threads / wave_size) + int(threadIdx.x) / wave_size;
+    const int in   = int(threadIdx.x) % wave_size / 8;
+    const int lane = int(threadIdx.x) % 8;
+    const int row  = wave * q6_stream_rows + in;
+    if (row >= rows) {
+        return;
+    }
+    const uint8_t *stream = weights + wave * q6_stream_bytes(blocks);
+    const int slot = 16 * (int(threadIdx.x) % wave_size);
+    float acc0 = 0;
+    float acc1 = 0;
+    #pragma unroll 1
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t *block = stream + q6_stream_factors(blocks) + b * q6_stream_block;
+        const U4 w0 = read<U4, 16>(block + slot);
+        const U4 w1 = read<U4, 16>(block + 512 + slot);
+        const U4 w2 = read<U4, 16>(block + 1024 + slot);
+        const uint32_t scales = read<uint32_t, 4>(block + 1536 + slot / 4);
+        const uint32_t d      = read<uint32_t, 4>(stream + 16 * b + 4 * in);
+
+        const H2    *xb = pairs + 128 * b + 4 * lane;
+        const float *sb = sums + 16 * b + 2 * lane;
+        const float a = q6_sixteen(w0[0], w0[1], w0[2], xb,      sb[0]);
+        const float c = q6_sixteen(w0[3], w1[0], w1[1], xb + 64, sb[1]);
+        const float e = q6_sixteen(w1[2], w1[3], w2[0], xb,      sb[0]);
+        const float f = q6_sixteen(w2[1], w2[2], w2[3], xb + 64, sb[1]);
+        acc0 = __builtin_fmaf(fp16_bits(uint16_t(d)),
+                              float(int8_t(scales))       * a + float(int8_t(scales >> 8))  * c, acc0);
+        acc1 = __builtin_fmaf(fp16_bits(uint16_t(d >> 16)),
+                              float(int8_t(scales >> 16)) * e + float(int8_t(scales >> 24)) * f, acc1);
+    }
+    acc0 = reduce_row<8>(acc0);
+    acc1 = reduce_row<8>(acc1);
+    if (lane == 0) {
+        y[row] = acc0;
+        if (row + 4 < rows) {
+            y[row + 4] = acc1;
+        }
+    }
+#endif // MV_HAVE_FDOT2
+}
+
+// Native Q6_K blocks to that layout, one thread per block. Rows past the end stay unwritten.
+__global__ void q6_stream_blocks(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst, int rows, int blocks) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(rows) * blocks) {
         return;
     }
-    const size_t count = padded_blocks(rows, blocks);
-    const size_t index = tiled_block(int(i / blocks), int(i % blocks), blocks);
-    const uint8_t *in = src + i * q6_bytes;
-    // each 16-byte segment holds eight bytes of each low plane
-    for (int half = 0; half < 2; ++half) {
-        for (int segment = 0; segment < 4; ++segment) {
-            uint8_t *out = dst + 128 * index + 64 * half + 16 * segment;
-            __builtin_memcpy(out,     in + 64 * half + 8 * segment,      8);
-            __builtin_memcpy(out + 8, in + 64 * half + 8 * segment + 32, 8);
+    const size_t row = i / blocks;
+    const int    b   = i % blocks;
+    const int    in  = row % 4;
+    const int    t   = row % q6_stream_rows / 4;
+    const uint8_t *from = src + i * q6_bytes;
+    uint8_t *stream = dst + row / q6_stream_rows * q6_stream_bytes(blocks);
+    uint8_t *block  = stream + q6_stream_factors(blocks) + b * q6_stream_block;
+    __builtin_memcpy(stream + 16 * b + 4 * in + 2 * t, from + q6_d, 2);
+    for (int lane = 0; lane < 8; ++lane) {
+        __builtin_memcpy(block + 1536 + 32 * in + 4 * lane + 2 * t, from + q6_scales + 2 * lane, 2);
+        for (int g = 0; g < 2; ++g) {
+            uint32_t p[8]; // two weights each, in the low six bits of the halves
+            for (int j = 0; j < 8; ++j) {
+                p[j] = 0;
+                for (int h = 0; h < 2; ++h) {
+                    const int n    = 32 * lane + 16 * g + 2 * j + h;
+                    const int part = n % 128;
+                    const uint32_t lo = from[64 * (n / 128) + part % 64] >> (4 * (part / 64)) & 15;
+                    const uint32_t hi = from[q6_qh + 32 * (n / 128) + part % 32] >> (2 * (part / 32)) & 3;
+                    p[j] |= (lo | hi << 4) << (16 * h);
+                }
+            }
+            const uint32_t w[3] = {
+                p[0] | p[1] << 6 | (p[6] >> 2 & 0x000f000fu) << 12,
+                p[2] | p[3] << 6 | (p[7] >> 2 & 0x000f000fu) << 12,
+                p[4] | p[5] << 6 | (p[6] & 0x00030003u) << 12 | (p[7] & 0x00030003u) << 14,
+            };
+            for (int j = 0; j < 3; ++j) {
+                const int n = 6 * t + 3 * g + j; // of the lane's twelve words
+                __builtin_memcpy(block + 512 * (n / 4) + 16 * (8 * in + lane) + 4 * (n % 4), &w[j], 4);
+            }
         }
     }
-    __builtin_memcpy(dst + 128 * count + 64 * index, in + q6_qh,     64);
-    __builtin_memcpy(dst + 192 * count + 16 * index, in + q6_scales, 16);
-    __builtin_memcpy(dst + 208 * count +  2 * index, in + q6_d,       2);
 }
 
 // Batched mat-mul: weights and activations as FP16 in LDS, V_WMMA_F32_16X16X16_F16 between them.
@@ -944,9 +1041,9 @@ static const uint8_t * packed_weights(const ggml_tensor * w, const ggml_tensor *
     const int    rows   = w->ne[1];
     const int    blocks = w->ne[0] / block_k;
     void       * data   = nullptr;
-    // Q6_K: rows in tiles of four. Q4_K: the streams of q4_stream_matvec, in tiles of four rows too.
-    const size_t n_blocks = q6 ? padded_blocks(rows, blocks) : size_t(stream_waves(rows, gate)) * blocks * stream_tiles * tile_rows;
-    if (cudaMalloc(&data, n_blocks * (q6 ? q6_bytes : q4_bytes)) != cudaSuccess) {
+    const size_t n_blocks = size_t(stream_waves(rows, gate)) * blocks * stream_tiles * tile_rows; // eight rows to a wave
+    const size_t bytes    = q6 ? stream_waves(rows, false) * q6_stream_bytes(blocks) : n_blocks * q4_bytes;
+    if (cudaMalloc(&data, bytes) != cudaSuccess) {
         GGML_LOG_WARN("%s: no memory for a packed copy of %s, decoding it from the native layout\n", __func__, w->name);
         data = nullptr;
     } else {
@@ -954,7 +1051,7 @@ static const uint8_t * packed_weights(const ggml_tensor * w, const ggml_tensor *
         const auto * src = static_cast<const uint8_t *>(w->data);
         auto       * dst = static_cast<uint8_t *>(data);
         if (q6) {
-            ggml_cuda_kernel_launch(repack_blocks, params, src, dst, rows, blocks);
+            ggml_cuda_kernel_launch(q6_stream_blocks, params, src, dst, rows, blocks);
         } else {
             ggml_cuda_kernel_launch(stream_blocks, params, src, gate ? static_cast<const uint8_t *>(gate->data) : nullptr, dst, rows, blocks);
         }
@@ -967,29 +1064,26 @@ template <int K>
 static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const float * x, float * y, cudaStream_t stream) {
     const int    rows   = w->ne[1];
     const auto * native = static_cast<const uint8_t *>(w->data);
-    const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
-    if (w->type == GGML_TYPE_Q4_K) {
-        if (const uint8_t * packed = packed_weights(w, gate, stream)) {
-            constexpr int waves = threads / wave_size;
-            const ggml_cuda_kernel_launch_params stream_params(dim3((stream_waves(rows, gate) + waves - 1) / waves), dim3(threads), 0, stream);
-            if (gate) {
-                ggml_cuda_kernel_launch(q4_stream_matvec<K, true>,  stream_params, packed, rows, x, y);
-            } else {
-                ggml_cuda_kernel_launch(q4_stream_matvec<K, false>, stream_params, packed, rows, x, y);
-            }
+    if (const uint8_t * packed = packed_weights(w, gate, stream)) {
+        constexpr int waves = threads / wave_size;
+        const ggml_cuda_kernel_launch_params stream_params(dim3((stream_waves(rows, gate) + waves - 1) / waves), dim3(threads), 0, stream);
+        if (w->type == GGML_TYPE_Q6_K) {
+            ggml_cuda_kernel_launch(q6_stream_matvec<K>, stream_params, packed, rows, x, y);
         } else if (gate) {
-            constexpr int per_group = gate_up_rows * threads / q4_lanes;
-            const ggml_cuda_kernel_launch_params gate_params(dim3((int64_t(rows) + per_group - 1) / per_group), dim3(threads), 0, stream);
-            ggml_cuda_kernel_launch(q4_gate_up<K>, gate_params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
+            ggml_cuda_kernel_launch(q4_stream_matvec<K, true>,  stream_params, packed, rows, x, y);
         } else {
-            const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
-            ggml_cuda_kernel_launch(q4_matvec_pair<K>, pair_params, native, rows, x, y);
+            ggml_cuda_kernel_launch(q4_stream_matvec<K, false>, stream_params, packed, rows, x, y);
         }
-    } else if (const uint8_t * packed = K > 4096 ? packed_weights(w, nullptr, stream) : nullptr) {
-        // the short K is mostly the head: packing LFM3's gains 3% for another 215 MB
-        ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
+    } else if (w->type == GGML_TYPE_Q6_K) {
+        const ggml_cuda_kernel_launch_params params(dim3(grid_size<8>(rows)), dim3(threads), 0, stream);
+        ggml_cuda_kernel_launch(q6_matvec<K, 8>, params, native, rows, x, y);
+    } else if (gate) {
+        constexpr int per_group = gate_up_rows * threads / q4_lanes;
+        const ggml_cuda_kernel_launch_params gate_params(dim3((int64_t(rows) + per_group - 1) / per_group), dim3(threads), 0, stream);
+        ggml_cuda_kernel_launch(q4_gate_up<K>, gate_params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
     } else {
-        ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, native, rows, x, y);
+        const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
+        ggml_cuda_kernel_launch(q4_matvec_pair<K>, pair_params, native, rows, x, y);
     }
 }
 
