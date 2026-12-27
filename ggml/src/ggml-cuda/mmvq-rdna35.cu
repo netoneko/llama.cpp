@@ -271,37 +271,55 @@ __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restr
 #endif // MV_HAVE_FDOT2
 }
 
+// Three output rows per lane group share each read of the activation, which is half of this kernel's time without the memory
+// reads. Two or five rows are slower than one.
+constexpr int gate_up_rows = 3;
+
 template<int k, Variant Layout>
 __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict__ gate,
                                                      const uint8_t *__restrict__ up,
                                                      int rows, const float *__restrict__ x,
                                                      float *__restrict__ y) {
 #ifdef MV_HAVE_FDOT2
+    constexpr int R = gate_up_rows;
     constexpr int blocks = k / block_k;
+    constexpr int part = threads / q4_lanes;
     __shared__ H2 pairs[k / 2];
     __shared__ float sums[k / 32];
     stage_x<k, true>(x, pairs, sums);
 
-    const int row = int(blockIdx.x) * (threads / q4_lanes) + int(threadIdx.x) / q4_lanes;
+    const int row = int(blockIdx.x) * R * part + int(threadIdx.x) / q4_lanes;
     const int lane = int(threadIdx.x) % q4_lanes;
     if (row >= rows) {
         return;
     }
     const size_t count = padded_blocks(rows, blocks);
-    float gate_sum = 0;
-    float up_sum = 0;
+    float gate_sum[R] = {};
+    float up_sum[R] = {};
     #pragma unroll 1
     for (int b = 0; b < blocks; ++b) {
-        const auto g = load_q4<Layout>(gate, row, b, blocks, count, lane);
-        const auto u = load_q4<Layout>(up, row, b, blocks, count, lane);
-        gate_sum = sum_q4(g, pairs + 128 * b, sums + 8 * b, lane, gate_sum);
-        up_sum = sum_q4(u, pairs + 128 * b, sums + 8 * b, lane, up_sum);
+        Q4Slice<Layout> g[R];
+        Q4Slice<Layout> u[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            // A short last tile reads its first row again rather than past the matrix.
+            const int src = row + r * part < rows ? row + r * part : row;
+            u[r] = load_q4<Layout>(up,   src, b, blocks, count, lane);
+            g[r] = load_q4<Layout>(gate, src, b, blocks, count, lane);
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            up_sum[r]   = sum_q4(u[r], pairs + 128 * b, sums + 8 * b, lane, up_sum[r]);
+            gate_sum[r] = sum_q4(g[r], pairs + 128 * b, sums + 8 * b, lane, gate_sum[r]);
+        }
     }
-    gate_sum = reduce_row<q4_lanes>(gate_sum);
-    up_sum = reduce_row<q4_lanes>(up_sum);
-    if (lane == 0) {
-        const float silu = gate_sum / (1.0f + __builtin_expf(-gate_sum));
-        y[row] = silu * up_sum;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float g = reduce_row<q4_lanes>(gate_sum[r]);
+        const float u = reduce_row<q4_lanes>(up_sum[r]);
+        if (lane == 0 && row + r * part < rows) {
+            y[row + r * part] = g / (1.0f + __builtin_expf(-g)) * u;
+        }
     }
 #endif // MV_HAVE_FDOT2
 }
@@ -822,12 +840,14 @@ static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const
     const auto * native = static_cast<const uint8_t *>(w->data);
     const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
     if (gate) {
+        constexpr int per_group = gate_up_rows * threads / q4_lanes;
+        const ggml_cuda_kernel_launch_params gate_params(dim3((int64_t(rows) + per_group - 1) / per_group), dim3(threads), 0, stream);
         const uint8_t * pu = packed_weights(w, stream);
         const uint8_t * pg = pu && gate->data != w->data ? packed_weights(gate, stream) : pu;
         if (pg) {
-            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::packed4>, params, pg, pu, rows, x, y);
+            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::packed4>, gate_params, pg, pu, rows, x, y);
         } else {
-            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::native4>, params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
+            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::native4>, gate_params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
         }
     } else if (w->type == GGML_TYPE_Q4_K) {
         const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
