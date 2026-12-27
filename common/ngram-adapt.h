@@ -164,8 +164,9 @@ struct common_ngram_adapt {
 
     void draft(llama_seq_id seq_id, const std::vector<llama_token> & prompt, llama_token last, int n_max, std::vector<llama_token> & out) {
         sequence & s = seqs[seq_id];
-        if (s.hist.size() > prompt.size()) {
-            begin(seq_id, prompt); // the caller went back
+        const size_t n_tail = std::min<size_t>(s.hist.size(), 16);
+        if (s.hist.size() > prompt.size() || !std::equal(s.hist.end() - n_tail, s.hist.end(), prompt.begin() + (s.hist.size() - n_tail))) {
+            begin(seq_id, prompt); // the caller went back or replaced tokens
         }
         for (size_t i = s.hist.size(); i < prompt.size(); ++i) {
             push(s, prompt[i], i >= s.n_prompt);
