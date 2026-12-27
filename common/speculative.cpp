@@ -2545,7 +2545,11 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         const char * env = std::getenv("LLAMA_NGRAM_ADAPT");
         const int    mode = env ? std::atoi(env) : 0;
         if (mode > 0) {
-            adapt = std::make_unique<common_ngram_adapt>(n_seq, mode > 1);
+            const char * log = std::getenv("LLAMA_NGRAM_LOG"); // mode 2: where to keep what the model wrote, one file per model
+            adapt = std::make_unique<common_ngram_adapt>(n_seq, mode > 1, log ? log : "");
+            if (log) {
+                LOG_INF("%s: %zu tokens of earlier requests from %s\n", __func__, adapt->n_replayed, log);
+            }
         }
     }
 

@@ -8,12 +8,22 @@
 // share of the votes and by where its strongest vote came from, so the odds are measured on the running model. A draft is
 // as long as its expected tokens pay for the wider pass. A pass costs about 6 us of table work.
 //
+// What earlier requests taught can outlive the process: every generated token is appended to a log, which the next start
+// replays into the table. The log holds token ids of one vocabulary, so every model needs its own.
+//
 
 #include "llama.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 struct common_ngram_adapt {
     using token = llama_token;
@@ -58,6 +68,7 @@ struct common_ngram_adapt {
         table ctx = table(1u << 17);
         std::vector<token> hist;
         size_t n_prompt = 0;
+        size_t n_logged = 0; // tokens of hist that are in the log or do not belong there
     };
     const bool use_past;
     std::vector<sequence> seqs;
@@ -65,7 +76,94 @@ struct common_ngram_adapt {
     struct odds { float hit = 0, all = 0; };
     odds stats[2][N_MAX + 1][10]{};
 
-    common_ngram_adapt(uint32_t n, bool p) : use_past(p), seqs(n), past(p ? 1u << 19 : 0) {}
+    std::string log_path; // empty: no log
+
+    common_ngram_adapt(uint32_t n, bool p, const std::string & log = "") : use_past(p), seqs(n), past(p ? 1u << 19 : 0) {
+        if (p && !log.empty()) {
+            log_load(log);
+            log_path = log;
+        }
+    }
+
+    ~common_ngram_adapt() {
+        for (auto & s : seqs) {
+            log_append(s);
+        }
+    }
+
+    common_ngram_adapt(const common_ngram_adapt &) = delete;
+    common_ngram_adapt & operator=(const common_ngram_adapt &) = delete;
+
+    // The log is a sequence of records of 32-bit words: LOG_MAGIC, the length of the context, the number of generated
+    // tokens, both token runs, and the sum of all words before it. A torn or damaged record is skipped.
+    static constexpr uint32_t LOG_MAGIC = 0x474c474e; // NGLG
+    static constexpr size_t   LOG_RUN   = 64;         // write at least this many tokens at a time while generating
+    static constexpr size_t   LOG_WORDS = 1u << 18;   // replayed from the end of the log: about what the table holds
+    size_t n_replayed = 0;
+
+    void log_append(sequence & s) {
+        const size_t from = s.n_logged, n = s.hist.size() - from;
+        s.n_logged = s.hist.size();
+        if (log_path.empty() || n == 0) {
+            return;
+        }
+        const size_t n_ctx = std::min<size_t>(from, N_MAX);
+        std::vector<uint32_t> rec = { LOG_MAGIC, uint32_t(n_ctx), uint32_t(n) };
+        rec.insert(rec.end(), s.hist.begin() + (from - n_ctx), s.hist.end());
+        uint32_t sum = 0;
+        for (uint32_t w : rec) {
+            sum += w;
+        }
+        rec.push_back(sum);
+#if !defined(_WIN32)
+        // one write per record, readable by the owner only: it is what the model said
+        const int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        const ssize_t len = rec.size()*sizeof(uint32_t);
+        const bool ok = fd >= 0 && write(fd, rec.data(), len) == len;
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (!ok) {
+            log_path.clear(); // guessing goes on without it
+        }
+#endif
+    }
+
+    void log_load(const std::string & path) {
+        std::vector<uint32_t> w;
+        if (FILE * f = fopen(path.c_str(), "rb")) {
+            fseek(f, 0, SEEK_END);
+            const long n = ftell(f)/long(sizeof(uint32_t));
+            const long skip = std::max(0l, n - long(LOG_WORDS));
+            w.resize(n - skip);
+            fseek(f, skip*long(sizeof(uint32_t)), SEEK_SET);
+            w.resize(fread(w.data(), sizeof(uint32_t), w.size(), f));
+            fclose(f);
+        }
+        std::vector<token> h;
+        for (size_t i = 0; i + 4 <= w.size();) {
+            const size_t n_ctx = w[i + 1], n = w[i + 2], end = i + 3 + n_ctx + n;
+            bool ok = w[i] == LOG_MAGIC && n_ctx <= N_MAX && n < w.size() && end < w.size();
+            if (ok) {
+                uint32_t sum = 0;
+                for (size_t j = i; j < end; ++j) {
+                    sum += w[j];
+                }
+                ok = sum == w[end];
+            }
+            if (!ok) {
+                ++i;
+                continue;
+            }
+            h.assign(w.begin() + i + 3, w.begin() + i + 3 + n_ctx);
+            for (size_t j = i + 3 + n_ctx; j < end; ++j) {
+                keys(h, [&](uint64_t k, int) { past[k & (past.size() - 1)].add(k, token(w[j])); });
+                h.push_back(token(w[j]));
+            }
+            n_replayed += n;
+            i = end + 1;
+        }
+    }
 
     template<class F>
     static void keys(const std::vector<token> & h, F visit) {
@@ -156,6 +254,7 @@ struct common_ngram_adapt {
 
     void begin(llama_seq_id seq_id, const std::vector<llama_token> & prompt) {
         sequence & s = seqs[seq_id];
+        log_append(s);
         // the next turn of a conversation extends the indexed tokens, anything else starts over
         if (s.hist.size() > prompt.size() || !std::equal(s.hist.begin(), s.hist.end(), prompt.begin())) {
             s.hist.clear();
@@ -166,6 +265,7 @@ struct common_ngram_adapt {
             push(s, prompt[i], false);
         }
         s.n_prompt = prompt.size();
+        s.n_logged = prompt.size();
     }
     void draft(llama_seq_id seq_id, const std::vector<llama_token> & prompt, llama_token last, int n_max, std::vector<llama_token> & out) {
         sequence & s = seqs[seq_id];
@@ -177,6 +277,9 @@ struct common_ngram_adapt {
             push(s, prompt[i], i >= s.n_prompt);
         }
         push(s, last, true);
+        if (s.hist.size() - s.n_logged >= LOG_RUN) {
+            log_append(s);
+        }
 
         // Hypothetical continuations never enter the tables.
         out.clear();
