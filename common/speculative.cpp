@@ -7,6 +7,7 @@
 #include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
+#include "ngram-adapt.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
@@ -2527,6 +2528,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // env: LLAMA_NGRAM_ADAPT=1 drafts by measured odds from the conversation, 2 also from earlier requests
+    std::unique_ptr<common_ngram_adapt> adapt;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
@@ -2537,10 +2541,18 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
+
+        const char * env = std::getenv("LLAMA_NGRAM_ADAPT");
+        const int    mode = env ? std::atoi(env) : 0;
+        if (mode > 0) {
+            adapt = std::make_unique<common_ngram_adapt>(n_seq, mode > 1);
+        }
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (adapt) {
+            adapt->begin(seq_id, prompt);
+        }
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2554,6 +2566,11 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+                continue;
+            }
+
+            if (adapt) {
+                adapt->draft(seq_id, *dp.prompt, dp.id_last, params.size_m, *dp.result);
                 continue;
             }
 

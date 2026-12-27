@@ -98,6 +98,7 @@ add_library(${TARGET}
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp
+    ngram-adapt.h
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
