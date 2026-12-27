@@ -2,150 +2,156 @@
 //
 // common/ngram-adapt.h: prompt lookup that drafts only what is worth a wider pass
 //
-// Contexts of 1..N_MAX tokens map to the token that followed them last, in the current conversation and (optionally)
-// in what the model wrote for earlier requests. Every generated token also scores the guess the tables would have
-// made for it, by context length and by how consistent that context has been, so the chance that a guess is right is
-// measured on the running model. A draft is as long as its expected tokens pay for the wider pass.
+// The last 1..6, 9 and 12 tokens each map to the up to four tokens that followed them, with counts, in the current
+// conversation and (optionally) in what the model wrote for earlier requests. All lengths and both sources vote, longer
+// ones with more weight. Every generated token also scores the guess that would have been made for it, by the winner's
+// share of the votes and by where its strongest vote came from, so the odds are measured on the running model. A draft is
+// as long as its expected tokens pay for the wider pass. A pass costs about 6 us of table work.
 //
 
 #include "llama.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <vector>
 
 struct common_ngram_adapt {
-    static constexpr int N_MAX     = 6;
-    static constexpr int N_BUCKETS = 2*N_MAX*4*4;
+    using token = llama_token;
+    static constexpr int N_MAX = 12;
     static constexpr int DRAFT_MAX = 3;
 
-    // time of a pass with 0..3 guessed tokens next to a plain one: LFM3-1.7B and Ministral-3-3B Q4_K_M on a Radeon 840M
-    static constexpr float COST[DRAFT_MAX + 1] = { 1.0f, 1.12f, 1.40f, 1.72f };
-    // tokens that the time of a plain pass is worth
-    static constexpr float RATE = 1.15f;
+    // What a pass with 1..3 guessed tokens costs more than a plain one, in tokens emitted in that time: (cost ratio - 1)
+    // times the 1.28 tokens a plain pass is worth. LFM3-1.7B and Ministral-3-3B Q4_K_M on a Radeon 840M have the same ratios.
+    static constexpr float EXTRA[DRAFT_MAX] = { 0.15f, 0.515f, 0.92f };
 
     struct entry {
-        uint64_t    key  = 0;
-        llama_token next = -1;
-        uint16_t    hits = 0; // how often in a row it was this token
-        uint16_t    seen = 0;
-    };
+        uint64_t key = 0;
+        token id[4] = {-1, -1, -1, -1};
+        int count[4] = {};
+        int total = 0;
 
-    struct table {
-        std::vector<entry> slots;
-
-        explicit table(size_t n_slots) : slots(n_slots) {} // a power of two
-
-        void clear() { std::fill(slots.begin(), slots.end(), entry()); }
-
-        const entry * find(uint64_t key) const {
-            const entry & e = slots[key & (slots.size() - 1)];
-            return e.key == key ? &e : nullptr;
-        }
-
-        // the newest context takes the slot
-        void add(uint64_t key, llama_token next) {
-            entry & e = slots[key & (slots.size() - 1)];
-            if (e.key != key) {
-                e = { key, next, 1, 1 };
-                return;
+        void add(uint64_t k, token t) {
+            if (key != k || total >= 32768) {
+                *this = entry{};
+                key = k;
             }
-            e.hits = e.next == next ? std::min(e.hits + 1, 60000) : 1;
-            e.next = next;
-            e.seen = std::min(e.seen + 1, 60000);
+            int i = 0;
+            while (i < 4 && id[i] != t) {
+                ++i;
+            }
+            // Protect the most recent continuation. Evicted observations
+            // remain in total so the remaining votes don't look unanimous.
+            if (i == 4) {
+                i = int(std::min_element(count + 1, count + 4) - count);
+                count[i] = 0;
+            }
+            ++total;
+            ++count[i];
+            id[i] = t;
+            std::swap(id[0], id[i]);
+            std::swap(count[0], count[i]);
         }
     };
 
+    using table = std::vector<entry>;
     struct sequence {
-        table ctx { 1u << 18 };
-        std::vector<llama_token> hist;
+        table ctx = table(1u << 17);
+        std::vector<token> hist;
         size_t n_prompt = 0;
     };
-
-    struct guess {
-        llama_token token  = -1;
-        int         bucket = -1;
-    };
-
     const bool use_past;
-
     std::vector<sequence> seqs;
     table past;
+    struct odds { float hit = 0, all = 0; };
+    odds stats[2][N_MAX + 1][10]{};
 
-    std::array<float, N_BUCKETS> n_hit;
-    std::array<float, N_BUCKETS> n_all;
+    common_ngram_adapt(uint32_t n, bool p) : use_past(p), seqs(n), past(p ? 1u << 19 : 0) {}
 
-    common_ngram_adapt(uint32_t n_seq, bool use_past) : use_past(use_past), seqs(n_seq), past(use_past ? 1u << 20 : 1) {
-        // start from a cautious guess that a few dozen tokens overrule
-        for (int b = 0; b < N_BUCKETS; ++b) {
-            const int n = b/16 % N_MAX, ratio = b % 4;
-            n_all[b] = 4.0f;
-            n_hit[b] = 4.0f*(0.10f + 0.06f*n + 0.08f*ratio);
-        }
-    }
-
-    // keys[n - 1] is the hash of the last n tokens of [toks, toks + len)
-    static int hash(const llama_token * toks, size_t len, uint64_t * keys) {
-        const int n_max = (int) std::min<size_t>(len, N_MAX);
-        uint64_t h = 0;
-        for (int n = 1; n <= n_max; ++n) {
-            h = (h ^ (uint64_t) (uint32_t) toks[len - n])*0x9E3779B97F4A7C15ull;
-            h ^= h >> 29;
-            keys[n - 1] = (h ^ (uint64_t) n) | (1ull << 63);
-        }
-        return n_max;
-    }
-
-    static int bucket_of(bool from_past, int n, const entry & e) {
-        const int seen  = std::min<int>(e.seen, 4) - 1;
-        const int ratio = std::min<int>(3, 4*e.hits/e.seen);
-        return ((from_past ? N_MAX : 0) + n - 1)*16 + seen*4 + ratio;
-    }
-
-    // the longest known context decides; the conversation wins unless its context is short and the past one is longer
-    guess predict(const sequence & s, const llama_token * toks, size_t len) const {
-        uint64_t keys[N_MAX];
-        const int n_max = hash(toks, len, keys);
-
-        const entry * ec = nullptr; int nc = n_max;
-        for (; nc > 0 && !(ec = s.ctx.find(keys[nc - 1])); --nc) {}
-
-        if (use_past && nc <= 2) {
-            const entry * ep = nullptr; int np = n_max;
-            for (; np > nc && !(ep = past.find(keys[np - 1])); --np) {}
-            if (ep && (ep->seen >= 2 || !ec)) {
-                return { ep->next, bucket_of(true, np, *ep) };
+    template<class F>
+    static void keys(const std::vector<token> & h, F visit) {
+        uint64_t hash = 1;
+        for (int n = 1; n <= N_MAX && size_t(n) <= h.size(); ++n) {
+            hash = (hash ^ uint32_t(h[h.size() - n]))*0x9E3779B97F4A7C15ull;
+            hash ^= hash >> 29;
+            if (n <= 6 || n == 9 || n == 12) {
+                visit(hash | (1ull << 63), n);
             }
         }
-        if (ec) {
-            return { ec->next, bucket_of(false, nc, *ec) };
-        }
-        return {};
     }
 
-    void push(sequence & s, llama_token tok, bool generated) {
-        const size_t len = s.hist.size();
-        if (generated) {
-            const guess g = predict(s, s.hist.data(), len);
-            if (g.bucket >= 0) {
-                if (n_all[g.bucket] > 1000.0f) { // follow the current work
-                    n_all[g.bucket] *= 0.5f;
-                    n_hit[g.bucket] *= 0.5f;
+    struct result {
+        token id = -1;
+        int src = 0, n = 0, bin = 0;
+        float p = 0;
+    };
+
+    result predict(const sequence & s) const {
+        struct candidate { token id; float score; int src, n; float peak; };
+        candidate a[4*2*N_MAX];
+        int m = 0;
+        float sum = 0;
+        keys(s.hist, [&](uint64_t k, int n) {
+            for (int j = 0; j <= int(use_past); ++j) {
+                const auto & tab = j ? past : s.ctx;
+                const auto & e = tab[k & (tab.size() - 1)];
+                if (e.key != k) {
+                    continue;
                 }
-                n_all[g.bucket] += 1.0f;
-                n_hit[g.bucket] += g.token == tok;
+                const float w = (1 << std::min(n, 10))*(j ? 1.5f : 1.f);
+                const float scale = w/e.total;
+                sum += w;
+                for (int i = 0; i < 4 && e.count[i]; ++i) {
+                    const float v = scale*e.count[i];
+                    int z = 0;
+                    while (z < m && a[z].id != e.id[i]) {
+                        ++z;
+                    }
+                    if (z == m) {
+                        a[m++] = {e.id[i], 0, 0, 0, 0};
+                    }
+                    a[z].score += v;
+                    if (v > a[z].peak) {
+                        a[z].peak = v;
+                        a[z].src = j;
+                        a[z].n = n;
+                    }
+                }
+            }
+        });
+        if (!m) {
+            return {};
+        }
+        for (int i = 1; i < m; ++i) {
+            if (a[i].score > a[0].score) std::swap(a[0], a[i]);
+        }
+        // Calibrate the winning share by the source and length of its strongest vote.
+        const int b = std::min(9, int(10*a[0].score/sum));
+        const int n = a[0].n;
+        const odds o = stats[a[0].src][n][b];
+        const float prior = (.12f + .055f*std::min(9, n))*(.35f + .07f*b);
+        return {a[0].id, a[0].src, n, b, (o.hit + 8*prior)/(o.all + 8)};
+    }
+
+    void push(sequence & s, token t, bool generated) {
+        if (generated) {
+            const result r = predict(s);
+            if (r.id >= 0) {
+                auto & o = stats[r.src][r.n][r.bin];
+                o.hit += r.id == t;
+                ++o.all;
+                if (o.all >= 65536) {
+                    o.hit *= .5f;
+                    o.all *= .5f;
+                }
             }
         }
-        uint64_t keys[N_MAX];
-        const int n_max = hash(s.hist.data(), len, keys);
-        for (int n = 1; n <= n_max; ++n) {
-            s.ctx.add(keys[n - 1], tok);
+        keys(s.hist, [&](uint64_t k, int) {
+            s.ctx[k & (s.ctx.size() - 1)].add(k, t);
             if (generated && use_past) {
-                past.add(keys[n - 1], tok);
+                past[k & (past.size() - 1)].add(k, t);
             }
-        }
-        s.hist.push_back(tok);
+        });
+        s.hist.push_back(t);
     }
 
     void begin(llama_seq_id seq_id, const std::vector<llama_token> & prompt) {
@@ -153,7 +159,7 @@ struct common_ngram_adapt {
         // the next turn of a conversation extends the indexed tokens, anything else starts over
         if (s.hist.size() > prompt.size() || !std::equal(s.hist.begin(), s.hist.end(), prompt.begin())) {
             s.hist.clear();
-            s.ctx.clear();
+            std::fill(s.ctx.begin(), s.ctx.end(), entry{});
         }
         s.hist.reserve(prompt.size() + 4096);
         for (size_t i = s.hist.size(); i < prompt.size(); ++i) {
@@ -161,7 +167,6 @@ struct common_ngram_adapt {
         }
         s.n_prompt = prompt.size();
     }
-
     void draft(llama_seq_id seq_id, const std::vector<llama_token> & prompt, llama_token last, int n_max, std::vector<llama_token> & out) {
         sequence & s = seqs[seq_id];
         const size_t n_tail = std::min<size_t>(s.hist.size(), 16);
@@ -173,28 +178,25 @@ struct common_ngram_adapt {
         }
         push(s, last, true);
 
-        llama_token tail[N_MAX + DRAFT_MAX];
-        size_t len = std::min<size_t>(s.hist.size(), N_MAX);
-        std::copy(s.hist.end() - len, s.hist.end(), tail);
-
-        float p = 1.0f, gain = 0.0f, best = 0.0f;
-        int   n_best = 0;
-        n_max = std::min(n_max, (int) DRAFT_MAX);
-        for (int k = 1; k <= n_max; ++k) {
-            const guess g = predict(s, tail, len);
-            if (g.bucket < 0) {
-                break;
-            }
-            p    *= n_hit[g.bucket]/n_all[g.bucket];
-            gain += p;
-            out.push_back(g.token);
-            tail[len++] = g.token;
-            const float value = gain - (COST[k] - COST[0])*RATE;
+        // Hypothetical continuations never enter the tables.
+        out.clear();
+        const size_t committed = s.hist.size();
+        float survival = 1, gain = 0, best = 0;
+        int take = 0;
+        for (int i = 0; i < std::min(n_max, DRAFT_MAX); ++i) {
+            const result r = predict(s);
+            if (r.id < 0) break;
+            survival *= r.p;
+            gain += survival;
+            s.hist.push_back(r.id);
+            out.push_back(r.id);
+            const float value = gain - EXTRA[i];
             if (value > best) {
-                best   = value;
-                n_best = k;
+                best = value;
+                take = i + 1;
             }
         }
-        out.resize(n_best);
+        s.hist.resize(committed);
+        out.resize(take);
     }
 };
