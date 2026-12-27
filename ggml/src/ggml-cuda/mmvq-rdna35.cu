@@ -28,15 +28,11 @@ constexpr int threads = 128;
 
 // Native GGUF byte offsets. All multi-byte fields are little-endian.
 constexpr int q4_bytes = 144;
-constexpr int q4_decoded_bytes = 148;
 constexpr int q4_qs = 16;
 constexpr int q6_bytes = 210;
 constexpr int q6_qh = 128;
 constexpr int q6_scales = 192;
 constexpr int q6_d = 208;
-
-enum class Variant { native4, packed4, packed2, decoded4 };
-
 
 static __host__ __device__ inline size_t tiled_block(int row, int block, int blocks) {
     return (size_t(row / tile_rows) * blocks + block) * tile_rows + row % tile_rows;
@@ -111,7 +107,13 @@ constexpr int stage_loads(int total) {
     return n;
 }
 
-template<int K, bool GroupSums>
+// Where q4_stream_matvec keeps pair j of the activation, within its block of 128. Eight lanes read four pairs each at a time,
+// 16 or 32 pairs apart in natural order, which puts them on a quarter of the LDS banks. Here they are consecutive.
+static __host__ __device__ constexpr int bank_order(int j) {
+    return (j & ~0x7c) | ((j & 0x60) >> 2) | ((j & 8) >> 1) | ((j & 4) << 3) | ((j & 16) << 2);
+}
+
+template<int K, bool GroupSums, bool BankOrder = false>
 __device__ __forceinline__ void stage_x(const float *x, H2 *pairs, float *sums) {
     static_assert(K % (4 * threads) == 0);
     constexpr int loads = stage_loads(K / (4 * threads));
@@ -128,8 +130,9 @@ __device__ __forceinline__ void stage_x(const float *x, H2 *pairs, float *sums) 
             const F4 f = fs[i];
             const H2 a = { _Float16(f[0]), _Float16(f[1]) };
             const H2 b = { _Float16(f[2]), _Float16(f[3]) };
-            pairs[2 * j] = a;
-            pairs[2 * j + 1] = b;
+            const int p = BankOrder ? bank_order(2 * j) : 2 * j;
+            pairs[p] = a;
+            pairs[p + 1] = b;
             if constexpr (GroupSums) {
                 float sum = (float(a[0]) + float(a[1])) + (float(b[0]) + float(b[1]));
                 sum += __shfl_xor(sum, 1);
@@ -161,32 +164,17 @@ inline int grid_size(int rows) {
 
 constexpr int q4_lanes = 8;
 
-template<Variant Layout>
 struct Q4Slice {
-    using Header = std::conditional_t<Layout == Variant::decoded4, U2, U4>;
     U4 nibble_words;
-    Header header;
+    U4 header;
 };
 
-template<Variant Layout>
-__device__ __forceinline__ Q4Slice<Layout> load_q4(const uint8_t *weights, int row, int block,
-                                                  int blocks, size_t count, int lane) {
-    constexpr bool packed = Layout != Variant::native4;
-    const size_t index = block_index(packed, row, block, blocks);
-    const uint8_t *header = packed ? weights + 128 * count + 16 * index
-                                   : weights + q4_bytes * index;
-    const uint8_t *qs = packed ? weights + 128 * index : header + q4_qs;
-    if constexpr (Layout == Variant::decoded4) {
-        const uint32_t dm = read<uint32_t, 4>(weights + 144 * count + 4 * index);
-        const uint32_t pair = read<uint32_t, 4>(header + 4 * (lane / 2));
-        return {read<U4, 16>(qs + lane * 16), {dm, pair}};
-    } else {
-        return {read<U4, 16>(qs + lane * 16), read<U4, 16>(header)};
-    }
+__device__ __forceinline__ Q4Slice load_q4(const uint8_t *weights, int row, int block, int blocks, int lane) {
+    const uint8_t *header = weights + q4_bytes * (size_t(row) * blocks + block);
+    return {read<U4, 16>(header + q4_qs + lane * 16), read<U4, 16>(header)};
 }
 
-template<Variant Layout>
-__device__ __forceinline__ float sum_q4(const Q4Slice<Layout> &tile, const H2 *x,
+__device__ __forceinline__ float sum_q4(const Q4Slice &tile, const H2 *x,
                                        const float *sums, int lane, float acc) {
     const int group = 2 * (lane / 2);
     const int pos = 16 * (lane % 2);
@@ -201,25 +189,16 @@ __device__ __forceinline__ float sum_q4(const Q4Slice<Layout> &tile, const H2 *x
         hi = dot_word<0>((q >> 4) & 0x0f0f0f0fu, xhi + 2 * i, hi);
     }
     const uint32_t dm = tile.header[0];
-    uint32_t scale;
-    uint32_t min;
-    if constexpr (Layout == Variant::decoded4) {
-        scale = tile.header[1];
-        min = tile.header[1] >> 16;
-    } else {
-        const int shift = 8 * (group & 2);
-        const uint32_t first_scale = tile.header[1] >> shift;
-        const uint32_t first_min = tile.header[2] >> shift;
-        const uint32_t last = tile.header[3] >> shift;
-        const uint32_t upper = 0u - uint32_t(group >> 2);
-        const uint32_t low_mask = ~upper & 0x3f3fu;
-        const uint32_t high_mask = upper & 0xc0c0u;
-        const uint32_t nibble_mask = upper & 0x0f0fu;
-        scale = (first_scale & low_mask) | ((first_scale & high_mask) >> 2)
-              | (last & nibble_mask);
-        min = (first_min & low_mask) | ((first_min & high_mask) >> 2)
-            | ((last >> 4) & nibble_mask);
-    }
+    const int shift = 8 * (group & 2);
+    const uint32_t first_scale = tile.header[1] >> shift;
+    const uint32_t first_min = tile.header[2] >> shift;
+    const uint32_t last = tile.header[3] >> shift;
+    const uint32_t upper = 0u - uint32_t(group >> 2);
+    const uint32_t low_mask = ~upper & 0x3f3fu;
+    const uint32_t high_mask = upper & 0xc0c0u;
+    const uint32_t nibble_mask = upper & 0x0f0fu;
+    const uint32_t scale = (first_scale & low_mask) | ((first_scale & high_mask) >> 2) | (last & nibble_mask);
+    const uint32_t min = (first_min & low_mask) | ((first_min & high_mask) >> 2) | ((last >> 4) & nibble_mask);
     // Each of the two lanes per group pair applies half the correction.
     const float min_term = float(uint8_t(min)) * sums[group]
                          + float(uint8_t(min >> 8)) * sums[group + 1];
@@ -229,9 +208,9 @@ __device__ __forceinline__ float sum_q4(const Q4Slice<Layout> &tile, const H2 *x
                           __builtin_fmaf(correction, min_term, acc));
 }
 
-// Two output rows per lane group from one activation: the loop of q4_gate_up on the two halves of a 32-row
-// tile. Against one row per lane group it is 28-36% faster on packed weights; Q6_K and the gate/up pair do not gain.
-template<int K, Variant Layout>
+// The Q4_K kernels for native blocks, for when there is no packed copy: q4_matvec_pair and q4_gate_up. Two output rows per lane group
+// share each read of the activation here.
+template<int K>
 __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restrict__ weights,
                                                           int rows, const float *__restrict__ x,
                                                           float *__restrict__ y) {
@@ -250,13 +229,12 @@ __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restr
     }
     // A short last tile reads its own row twice rather than past the matrix.
     const int src1 = row1 < rows ? row1 : row0;
-    const size_t count = padded_blocks(rows, blocks);
     float acc0 = 0;
     float acc1 = 0;
     #pragma unroll 1
     for (int b = 0; b < blocks; ++b) {
-        const auto w0 = load_q4<Layout>(weights, row0, b, blocks, count, lane);
-        const auto w1 = load_q4<Layout>(weights, src1, b, blocks, count, lane);
+        const auto w0 = load_q4(weights, row0, b, blocks, lane);
+        const auto w1 = load_q4(weights, src1, b, blocks, lane);
         acc0 = sum_q4(w0, pairs + 128 * b, sums + 8 * b, lane, acc0);
         acc1 = sum_q4(w1, pairs + 128 * b, sums + 8 * b, lane, acc1);
     }
@@ -275,7 +253,7 @@ __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restr
 // reads. Two or five rows are slower than one.
 constexpr int gate_up_rows = 3;
 
-template<int k, Variant Layout>
+template<int k>
 __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict__ gate,
                                                      const uint8_t *__restrict__ up,
                                                      int rows, const float *__restrict__ x,
@@ -293,19 +271,18 @@ __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict_
     if (row >= rows) {
         return;
     }
-    const size_t count = padded_blocks(rows, blocks);
     float gate_sum[R] = {};
     float up_sum[R] = {};
     #pragma unroll 1
     for (int b = 0; b < blocks; ++b) {
-        Q4Slice<Layout> g[R];
-        Q4Slice<Layout> u[R];
+        Q4Slice g[R];
+        Q4Slice u[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
             // A short last tile reads its first row again rather than past the matrix.
             const int src = row + r * part < rows ? row + r * part : row;
-            u[r] = load_q4<Layout>(up,   src, b, blocks, count, lane);
-            g[r] = load_q4<Layout>(gate, src, b, blocks, count, lane);
+            u[r] = load_q4(up,   src, b, blocks, lane);
+            g[r] = load_q4(gate, src, b, blocks, lane);
         }
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -322,6 +299,154 @@ __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict_
         }
     }
 #endif // MV_HAVE_FDOT2
+}
+
+// The layout of the packed Q4_K copies: everything a wave reads is one run of memory. For each block of K come two tiles of four
+// rows, 4 x 128 bytes of nibbles and then their 4 x 16 bytes of headers. The tiles are two of one matrix, or one of up and the same
+// of gate. Reading alone, the weights of a gate/up pair arrive at 113 GB/s this way and at 70-90 from three or one row per lane
+// group of separately tiled matrices (Radeon 840M).
+constexpr int stream_tile  = tile_rows * q4_bytes;
+constexpr int stream_tiles = 2;
+
+static __host__ __device__ constexpr int stream_rows(bool gated) {
+    return gated ? tile_rows : stream_tiles * tile_rows; // per wave
+}
+
+static inline int64_t stream_waves(int rows, bool gated) {
+    return (int64_t(rows) + stream_rows(gated) - 1) / stream_rows(gated);
+}
+
+// Nibbles are stored so that a shift and a mask make an operand of the dot: weights 0 2 4 .. of a word in its low half and 1 3 5 ..
+// in its high half, first the two pairs of the lower group, then those of the upper.
+__device__ __forceinline__ uint32_t pair_planar(uint32_t q) {
+    return (q & 0xf000000fu)
+         | ((q >> 12) & 0x000000f0u) | ((q <<  4) & 0x00000f00u)
+         | ((q >>  8) & 0x0000f000u) | ((q <<  8) & 0x000f0000u)
+         | ((q >>  4) & 0x00f00000u) | ((q << 12) & 0x0f000000u);
+}
+
+// Two weights as FP16 16 + q: the nibbles go right below an exponent of 4. The 16 is taken off once a group, with the sum of x.
+constexpr float pair_bias = 16.0f;
+
+template<int Slot>
+__device__ __forceinline__ H2 biased_pair(uint32_t q) {
+    constexpr int shift = 6 - 4 * Slot;
+    if constexpr (shift >= 0) {
+        q <<= shift;
+    } else {
+        q >>= -shift;
+    }
+    return __builtin_bit_cast(H2, (q & 0x03c003c0u) | 0x4c004c00u);
+}
+
+// sum_q4 on that layout, x being the block's activation in bank_order
+__device__ __forceinline__ float sum_q4_stream(U4 nibble_words, U4 header, const H2 *x, const float *sums, int lane, float acc) {
+    const int group = lane & 6;
+    float lo = 0;
+    float hi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q = nibble_words[i];
+        const H2 *xlo = x + 4 * lane + 32 * (i / 2) + 2 * (i % 2);
+        const H2 *xhi = xlo + 64;
+        lo = dot_pair(biased_pair<0>(q), xlo[0], lo);
+        hi = dot_pair(biased_pair<2>(q), xhi[0], hi);
+        lo = dot_pair(biased_pair<1>(q), xlo[1], lo);
+        hi = dot_pair(biased_pair<3>(q), xhi[1], hi);
+    }
+    const int shift = 8 * (group & 2);
+    const uint32_t first_scale = header[1] >> shift;
+    const uint32_t first_min   = header[2] >> shift;
+    const uint32_t last        = header[3] >> shift;
+    const uint32_t upper       = 0u - uint32_t(group >> 2);
+    const uint32_t low_mask    = ~upper & 0x3f3fu;
+    const uint32_t high_mask   = upper & 0xc0c0u;
+    const uint32_t nibble_mask = upper & 0x0f0fu;
+    const uint32_t scale = (first_scale & low_mask) | ((first_scale & high_mask) >> 2) | (last & nibble_mask);
+    const uint32_t min   = (first_min   & low_mask) | ((first_min   & high_mask) >> 2) | ((last >> 4) & nibble_mask);
+
+    // Each of the two lanes per group pair applies half the corrections.
+    lo = __builtin_fmaf(-0.5f * pair_bias, sums[group],     lo);
+    hi = __builtin_fmaf(-0.5f * pair_bias, sums[group + 1], hi);
+    const float min_term   = float(uint8_t(min)) * sums[group] + float(uint8_t(min >> 8)) * sums[group + 1];
+    const float quant_term = float(uint8_t(scale)) * lo + float(uint8_t(scale >> 8)) * hi;
+    const float correction = -0.5f * fp16_bits(uint16_t(header[0] >> 16));
+    return __builtin_fmaf(fp16_bits(uint16_t(header[0])), quant_term, __builtin_fmaf(correction, min_term, acc));
+}
+
+// y = W x, or silu(G x) * (U x) with both matrices in the one stream
+template<int K, bool Gated>
+__global__ __launch_bounds__(threads) void q4_stream_matvec(const uint8_t *__restrict__ weights,
+                                                            int rows, const float *__restrict__ x,
+                                                            float *__restrict__ y) {
+#ifdef MV_HAVE_FDOT2
+    constexpr int blocks = K / block_k;
+    __align__(16) __shared__ H2 pairs[K / 2];
+    __shared__ float sums[K / 32];
+    stage_x<K, true, true>(x, pairs, sums);
+
+    const int wave = int(blockIdx.x) * (threads / wave_size) + int(threadIdx.x) / wave_size;
+    const int in   = int(threadIdx.x) % wave_size / q4_lanes;
+    const int lane = int(threadIdx.x) % q4_lanes;
+    const int row  = wave * stream_rows(Gated) + in;
+    if (row >= rows) {
+        return;
+    }
+    const uint8_t *stream = weights + size_t(wave) * blocks * stream_tiles * stream_tile;
+    float acc[stream_tiles] = {};
+    #pragma unroll 1
+    for (int b = 0; b < blocks; ++b) {
+        U4 nibbles[stream_tiles];
+        U4 headers[stream_tiles];
+        #pragma unroll
+        for (int t = 0; t < stream_tiles; ++t) {
+            const uint8_t *tile = stream + (b * stream_tiles + t) * stream_tile;
+            nibbles[t] = read<U4, 16>(tile + 128 * in + 16 * lane);
+            headers[t] = read<U4, 16>(tile + 128 * tile_rows + 16 * in);
+        }
+        #pragma unroll
+        for (int t = 0; t < stream_tiles; ++t) {
+            acc[t] = sum_q4_stream(nibbles[t], headers[t], pairs + 128 * b, sums + 8 * b, lane, acc[t]);
+        }
+    }
+    const float sum0 = reduce_row<q4_lanes>(acc[0]);
+    const float sum1 = reduce_row<q4_lanes>(acc[1]);
+    if (lane == 0) {
+        if constexpr (Gated) {
+            y[row] = sum1 / (1.0f + __builtin_expf(-sum1)) * sum0;
+        } else {
+            y[row] = sum0;
+            if (row + tile_rows < rows) {
+                y[row + tile_rows] = sum1;
+            }
+        }
+    }
+#endif // MV_HAVE_FDOT2
+}
+
+// Native block order to that layout, one thread per block. gate is null for a single matrix. Rows past the end stay unwritten:
+// their sums are computed and dropped.
+__global__ void stream_blocks(const uint8_t *__restrict__ w, const uint8_t *__restrict__ gate, uint8_t *__restrict__ dst,
+                              int rows, int blocks) {
+    const size_t i     = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tile  = i / tile_rows;
+    const int    in    = i % tile_rows;
+    const int    t     = tile % stream_tiles;
+    const int    b     = tile / stream_tiles % blocks;
+    const size_t wave  = tile / stream_tiles / blocks;
+    const size_t row   = wave * stream_rows(gate != nullptr) + (gate ? 0 : t * tile_rows) + in;
+    if (row >= size_t(rows)) {
+        return;
+    }
+    const uint8_t *src = (gate && t ? gate : w) + (row * blocks + b) * q4_bytes;
+    uint8_t *out = dst + tile * stream_tile;
+    __builtin_memcpy(out + 128 * tile_rows + 16 * in, src, q4_qs);
+    for (int j = 0; j < 32; ++j) {
+        uint32_t q;
+        __builtin_memcpy(&q, src + q4_qs + 4 * j, 4);
+        q = pair_planar(q);
+        __builtin_memcpy(out + 128 * in + 4 * j, &q, 4);
+    }
 }
 
 template<int Lanes>
@@ -439,8 +564,7 @@ __global__ __launch_bounds__(threads) void q6_matvec(const uint8_t *__restrict__
 #endif // MV_HAVE_FDOT2
 }
 
-// Native block order to the four-row tiled planes of block_index(true, ..), one thread per block.
-template<bool Q6>
+// Q6_K blocks from their native order to the four-row tiled planes of block_index(true, ..), one thread per block.
 __global__ void repack_blocks(const uint8_t *__restrict__ src, uint8_t *__restrict__ dst, int rows, int blocks) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(rows) * blocks) {
@@ -448,24 +572,18 @@ __global__ void repack_blocks(const uint8_t *__restrict__ src, uint8_t *__restri
     }
     const size_t count = padded_blocks(rows, blocks);
     const size_t index = tiled_block(int(i / blocks), int(i % blocks), blocks);
-    if constexpr (Q6) {
-        const uint8_t *in = src + i * q6_bytes;
-        // each 16-byte segment holds eight bytes of each low plane
-        for (int half = 0; half < 2; ++half) {
-            for (int segment = 0; segment < 4; ++segment) {
-                uint8_t *out = dst + 128 * index + 64 * half + 16 * segment;
-                __builtin_memcpy(out,     in + 64 * half + 8 * segment,      8);
-                __builtin_memcpy(out + 8, in + 64 * half + 8 * segment + 32, 8);
-            }
+    const uint8_t *in = src + i * q6_bytes;
+    // each 16-byte segment holds eight bytes of each low plane
+    for (int half = 0; half < 2; ++half) {
+        for (int segment = 0; segment < 4; ++segment) {
+            uint8_t *out = dst + 128 * index + 64 * half + 16 * segment;
+            __builtin_memcpy(out,     in + 64 * half + 8 * segment,      8);
+            __builtin_memcpy(out + 8, in + 64 * half + 8 * segment + 32, 8);
         }
-        __builtin_memcpy(dst + 128 * count + 64 * index, in + q6_qh,     64);
-        __builtin_memcpy(dst + 192 * count + 16 * index, in + q6_scales, 16);
-        __builtin_memcpy(dst + 208 * count +  2 * index, in + q6_d,       2);
-    } else {
-        const uint8_t *in = src + i * q4_bytes;
-        __builtin_memcpy(dst + 128 * index,              in + q4_qs, 128);
-        __builtin_memcpy(dst + 128 * count + 16 * index, in,          16);
     }
+    __builtin_memcpy(dst + 128 * count + 64 * index, in + q6_qh,     64);
+    __builtin_memcpy(dst + 192 * count + 16 * index, in + q6_scales, 16);
+    __builtin_memcpy(dst + 208 * count +  2 * index, in + q6_d,       2);
 }
 
 // Batched mat-mul: weights and activations as FP16 in LDS, V_WMMA_F32_16X16X16_F16 between them.
@@ -754,13 +872,14 @@ __global__ __launch_bounds__(mm_threads) void mm_wmma(const uint8_t *__restrict_
 
 } // namespace
 
-// Packed copies of weights by address. The native tensor stays: MMQ, GET_ROWS and the CPU read it.
+// Packed copies of weights by the addresses of the matrix and of the gate it shares its stream with (0 without). The native tensors
+// stay: MMQ, GET_ROWS and the CPU read them.
 struct packed_copy {
     void * data; // null: the allocation failed, keep using the native layout
     size_t native_bytes;
 };
 static std::mutex                          packed_mutex;
-static std::map<uintptr_t, packed_copy>    packed_copies;
+static std::map<std::pair<uintptr_t, uintptr_t>, packed_copy> packed_copies;
 
 // 0: never, 1: tensors in weight buffers (default), 2: any tensor, packed again for each launch (for tests)
 static int repack_mode() {
@@ -777,57 +896,67 @@ void ggml_cuda_mmvq_rdna35_forget(const void * data, size_t size) {
         return;
     }
     const uintptr_t lo = reinterpret_cast<uintptr_t>(data);
-    // the copies' sources do not overlap, so only the last one starting before the range can reach into it
-    auto it = packed_copies.lower_bound(lo);
-    if (it != packed_copies.begin()) {
-        auto prev = std::prev(it);
-        if (prev->first + prev->second.native_bytes > lo) {
-            it = prev;
+    const uintptr_t hi = lo + size;
+    for (auto it = packed_copies.begin(); it != packed_copies.end();) {
+        // a gate has the size of its up matrix
+        const auto     [w, gate] = it->first;
+        const uintptr_t bytes    = it->second.native_bytes;
+        if ((w < hi && w + bytes > lo) || (gate && gate < hi && gate + bytes > lo)) {
+            if (it->second.data) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFree(it->second.data));
+            }
+            it = packed_copies.erase(it);
+        } else {
+            ++it;
         }
-    }
-    while (it != packed_copies.end() && it->first < lo + size) {
-        if (it->second.data) {
-            CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaFree(it->second.data));
-        }
-        it = packed_copies.erase(it);
     }
 }
 
-// The packed copy of w, made on first use. Null if w has to be read in its native layout.
-static const uint8_t * packed_weights(const ggml_tensor * w, cudaStream_t stream) {
+// The packed copy of w (and gate), made on first use. Null if they have to be read in their native layout.
+static const uint8_t * packed_weights(const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream) {
     const int mode = repack_mode();
-    if (mode == 0 || (mode == 1 && (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS))) {
+    if (mode == 0) {
         return nullptr;
     }
-    const uintptr_t key    = reinterpret_cast<uintptr_t>(w->data);
+    for (const ggml_tensor * t : { w, gate }) {
+        if (mode == 1 && t && (!t->buffer || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+            return nullptr;
+        }
+    }
+    const auto      key    = std::make_pair(reinterpret_cast<uintptr_t>(w->data), gate ? reinterpret_cast<uintptr_t>(gate->data) : 0);
     const size_t    native = ggml_nbytes(w);
     if (mode == 2) {
         ggml_cuda_mmvq_rdna35_forget(w->data, native);
+        if (gate) {
+            ggml_cuda_mmvq_rdna35_forget(gate->data, native);
+        }
     }
 
     std::lock_guard<std::mutex> lock(packed_mutex);
     const auto found = packed_copies.find(key);
-    if (found != packed_copies.end() && found->second.native_bytes == native) {
+    if (found != packed_copies.end()) {
+        GGML_ASSERT(found->second.native_bytes == native);
         return static_cast<const uint8_t *>(found->second.data);
     }
-    GGML_ASSERT(found == packed_copies.end());
 
     const bool   q6     = w->type == GGML_TYPE_Q6_K;
     const int    rows   = w->ne[1];
     const int    blocks = w->ne[0] / block_k;
     void       * data   = nullptr;
-    if (cudaMalloc(&data, padded_blocks(rows, blocks) * (q6 ? q6_bytes : q4_bytes)) != cudaSuccess) {
+    // Q6_K: rows in tiles of four. Q4_K: the streams of q4_stream_matvec, in tiles of four rows too.
+    const size_t n_blocks = q6 ? padded_blocks(rows, blocks) : size_t(stream_waves(rows, gate)) * blocks * stream_tiles * tile_rows;
+    if (cudaMalloc(&data, n_blocks * (q6 ? q6_bytes : q4_bytes)) != cudaSuccess) {
         GGML_LOG_WARN("%s: no memory for a packed copy of %s, decoding it from the native layout\n", __func__, w->name);
         data = nullptr;
     } else {
-        const ggml_cuda_kernel_launch_params params(dim3((int64_t(rows) * blocks + threads - 1) / threads), dim3(threads), 0, stream);
+        const ggml_cuda_kernel_launch_params params(dim3((n_blocks + threads - 1) / threads), dim3(threads), 0, stream);
         const auto * src = static_cast<const uint8_t *>(w->data);
         auto       * dst = static_cast<uint8_t *>(data);
         if (q6) {
-            ggml_cuda_kernel_launch(repack_blocks<true>,  params, src, dst, rows, blocks);
+            ggml_cuda_kernel_launch(repack_blocks, params, src, dst, rows, blocks);
         } else {
-            ggml_cuda_kernel_launch(repack_blocks<false>, params, src, dst, rows, blocks);
+            ggml_cuda_kernel_launch(stream_blocks, params, src, gate ? static_cast<const uint8_t *>(gate->data) : nullptr, dst, rows, blocks);
         }
     }
     packed_copies[key] = { data, native };
@@ -839,24 +968,24 @@ static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const
     const int    rows   = w->ne[1];
     const auto * native = static_cast<const uint8_t *>(w->data);
     const ggml_cuda_kernel_launch_params params(dim3(grid_size<q4_lanes>(rows)), dim3(threads), 0, stream);
-    if (gate) {
-        constexpr int per_group = gate_up_rows * threads / q4_lanes;
-        const ggml_cuda_kernel_launch_params gate_params(dim3((int64_t(rows) + per_group - 1) / per_group), dim3(threads), 0, stream);
-        const uint8_t * pu = packed_weights(w, stream);
-        const uint8_t * pg = pu && gate->data != w->data ? packed_weights(gate, stream) : pu;
-        if (pg) {
-            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::packed4>, gate_params, pg, pu, rows, x, y);
+    if (w->type == GGML_TYPE_Q4_K) {
+        if (const uint8_t * packed = packed_weights(w, gate, stream)) {
+            constexpr int waves = threads / wave_size;
+            const ggml_cuda_kernel_launch_params stream_params(dim3((stream_waves(rows, gate) + waves - 1) / waves), dim3(threads), 0, stream);
+            if (gate) {
+                ggml_cuda_kernel_launch(q4_stream_matvec<K, true>,  stream_params, packed, rows, x, y);
+            } else {
+                ggml_cuda_kernel_launch(q4_stream_matvec<K, false>, stream_params, packed, rows, x, y);
+            }
+        } else if (gate) {
+            constexpr int per_group = gate_up_rows * threads / q4_lanes;
+            const ggml_cuda_kernel_launch_params gate_params(dim3((int64_t(rows) + per_group - 1) / per_group), dim3(threads), 0, stream);
+            ggml_cuda_kernel_launch(q4_gate_up<K>, gate_params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
         } else {
-            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::native4>, gate_params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
+            const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
+            ggml_cuda_kernel_launch(q4_matvec_pair<K>, pair_params, native, rows, x, y);
         }
-    } else if (w->type == GGML_TYPE_Q4_K) {
-        const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
-        if (const uint8_t * packed = packed_weights(w, stream)) {
-            ggml_cuda_kernel_launch(q4_matvec_pair<K, Variant::packed4>, pair_params, packed, rows, x, y);
-        } else {
-            ggml_cuda_kernel_launch(q4_matvec_pair<K, Variant::native4>, pair_params, native, rows, x, y);
-        }
-    } else if (const uint8_t * packed = K > 4096 ? packed_weights(w, stream) : nullptr) {
+    } else if (const uint8_t * packed = K > 4096 ? packed_weights(w, nullptr, stream) : nullptr) {
         // the short K is mostly the head: packing LFM3's gains 3% for another 215 MB
         ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
     } else {
