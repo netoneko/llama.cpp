@@ -434,7 +434,17 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n = needs_rs_seq ? draft.n_max : 0u;
+
+        // A lookup draft is rejected as often as any other. Without snapshots a recurrent model restores a checkpoint and
+        // decodes the accepted tokens again, a second pass for nearly every round.
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+                n = std::max<uint32_t>(n, ngram_simple.size_m);
+            }
+        }
+
+        return n;
     }
 };
 
