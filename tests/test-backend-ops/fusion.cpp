@@ -4917,6 +4917,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             false, 1, 1, false, false, true, false, {1, 1}));
     }
 
+    // ... and of a few columns, for the RDNA3.5 kernels
+    for (int64_t m : {2, 5, 7, 8}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, m, 1022, 2048,
+            false, 1, 1, false, false, true, false, {1, 1}));
+    }
+
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
