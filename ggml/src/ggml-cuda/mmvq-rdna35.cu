@@ -867,8 +867,8 @@ bool ggml_cuda_mmvq_rdna35_gate_up(const ggml_tensor * up, const ggml_tensor * g
         up->src[0]->type == GGML_TYPE_Q4_K && gate->src[0]->type == GGML_TYPE_Q4_K && rdna35_embd(up->src[0]->ne[0]);
 }
 
-bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                           const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+// whether type, shape and placement of a product fit the kernels, fusion aside
+static bool rdna35_fits(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     if (!rdna35_enabled()) {
         return false;
     }
@@ -887,16 +887,27 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     // the kernels read src1 while they write dst
     const auto * x0 = static_cast<const char *>(src1->data);
     const auto * y0 = static_cast<const char *>(dst->data);
-    if (x0 < y0 + rows*sizeof(float) && y0 < x0 + k*sizeof(float)) {
+    return x0 >= y0 + rows*sizeof(float) || y0 >= x0 + k*sizeof(float);
+}
+
+bool ggml_cuda_mmvq_rdna35_plain(const ggml_tensor * mm) {
+    return mm->op == GGML_OP_MUL_MAT && rdna35_fits(mm->src[0], mm->src[1], nullptr, mm);
+}
+
+bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                           const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (!rdna35_fits(src0, src1, ids, dst)) {
         return false;
     }
+
+    const int64_t k = src0->ne[0];
 
     const ggml_tensor * gate = nullptr;
     if (fusion) {
         if (!fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale || fusion->shared_up ||
             fusion->glu_op != GGML_GLU_OP_SWIGLU || src0->type != GGML_TYPE_Q4_K || !rdna35_embd(k) ||
             fusion->gate->type != GGML_TYPE_Q4_K || !ggml_are_same_shape(fusion->gate, src0) ||
-            !ggml_is_contiguous(fusion->gate) || !aligned(fusion->gate->data)) {
+            !ggml_is_contiguous(fusion->gate) || reinterpret_cast<uintptr_t>(fusion->gate->data) % 16 != 0) {
             return false;
         }
         gate = fusion->gate;
@@ -1059,6 +1070,10 @@ bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context &, const ggml_tensor *, cons
 void ggml_cuda_mmvq_rdna35_forget(const void *, size_t) {}
 
 bool ggml_cuda_mmvq_rdna35_gate_up(const ggml_tensor *, const ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_mmvq_rdna35_plain(const ggml_tensor *) {
     return false;
 }
 

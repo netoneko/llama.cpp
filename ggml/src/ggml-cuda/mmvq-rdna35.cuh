@@ -14,6 +14,10 @@ void ggml_cuda_mmvq_rdna35_forget(const void * data, size_t size);
 bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
     const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
 
+// whether the kernels take this MUL_MAT when nothing is fused into it: they have no fused bias, and a separate ADD costs less than
+// the generic kernel
+bool ggml_cuda_mmvq_rdna35_plain(const ggml_tensor * mm);
+
 // The same for a batch of columns (Q4_K and Q6_K, one matrix on each side). GGML_HIP_RDNA35_MMQ=0 disables it.
 bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
     const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
