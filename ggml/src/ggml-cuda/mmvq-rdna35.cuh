@@ -18,6 +18,9 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
     const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
 
+// columns from which that beats ggml's few-column paths (GGML_HIP_RDNA35_MMQ_MIN_COLS overrides it)
+int64_t ggml_cuda_mmq_rdna35_min_cols();
+
 // gate/up/SWIGLU for a batch of columns, the products in between never written. False if it does not fit.
 bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
 

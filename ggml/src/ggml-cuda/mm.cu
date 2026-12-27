@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-rdna35.cuh"
 #include "mm-small-k.cuh"
 
 #include <cctype>
@@ -509,6 +510,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // the RDNA3.5 kernel for a batch, from the number of columns where it beats the paths below
+    if (ne11 >= ggml_cuda_mmq_rdna35_min_cols() && ggml_cuda_mmq_rdna35(ctx, src0, src1, nullptr, dst, nullptr)) {
+        return false;
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);

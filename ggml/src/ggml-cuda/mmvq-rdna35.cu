@@ -1001,6 +1001,14 @@ bool ggml_cuda_mmq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     return true;
 }
 
+int64_t ggml_cuda_mmq_rdna35_min_cols() {
+    static const int64_t min_cols = [] {
+        const char * env = getenv("GGML_HIP_RDNA35_MMQ_MIN_COLS");
+        return env ? std::max<int64_t>(atoi(env), 2) : int64_t(2);
+    }();
+    return min_cols;
+}
+
 bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_RDNA35_MMQ_GATE");
@@ -1008,9 +1016,7 @@ bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_te
     }();
     const ggml_tensor * src0 = up->src[0];
     const ggml_tensor * src1 = up->src[1];
-    // below this ggml has kernels of its own for the pair
-    constexpr int64_t min_cols = 25;
-    if (!enabled || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || gate->src[1] != src1 || src1->ne[1] < min_cols ||
+    if (!enabled || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || gate->src[1] != src1 || src1->ne[1] < ggml_cuda_mmq_rdna35_min_cols() ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0) ||
         gate->src[0]->type != src0->type || !ggml_are_same_shape(gate->src[0], src0) || !ggml_is_contiguous(gate->src[0]) ||
         reinterpret_cast<uintptr_t>(gate->src[0]->data) % 16 != 0 || !ggml_are_same_shape(glu, up) || !mmq_rdna35_supported(src0, src1, glu)) {
@@ -1021,6 +1027,10 @@ bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_te
 }
 
 #else
+
+int64_t ggml_cuda_mmq_rdna35_min_cols() {
+    return INT64_MAX;
+}
 
 void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context *) {}
 void ggml_cuda_rdna35_free(const ggml_backend_cuda_context *) {}
