@@ -4913,6 +4913,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 7680, 2048,
             false, 1, 1, false, false, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 9216, 3072,
+            false, 1, 1, false, false, true, false, {1, 1}));
     }
 
     for (bool b : {false, true}) {

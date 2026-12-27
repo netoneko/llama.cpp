@@ -271,13 +271,12 @@ __global__ __launch_bounds__(threads) void q4_matvec_pair(const uint8_t *__restr
 #endif // MV_HAVE_FDOT2
 }
 
-template<Variant Layout>
+template<int k, Variant Layout>
 __global__ __launch_bounds__(threads) void q4_gate_up(const uint8_t *__restrict__ gate,
                                                      const uint8_t *__restrict__ up,
                                                      int rows, const float *__restrict__ x,
                                                      float *__restrict__ y) {
 #ifdef MV_HAVE_FDOT2
-    constexpr int k = 2048;
     constexpr int blocks = k / block_k;
     __shared__ H2 pairs[k / 2];
     __shared__ float sums[k / 32];
@@ -826,9 +825,9 @@ static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const
         const uint8_t * pu = packed_weights(w, stream);
         const uint8_t * pg = pu && gate->data != w->data ? packed_weights(gate, stream) : pu;
         if (pg) {
-            ggml_cuda_kernel_launch(q4_gate_up<Variant::packed4>, params, pg, pu, rows, x, y);
+            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::packed4>, params, pg, pu, rows, x, y);
         } else {
-            ggml_cuda_kernel_launch(q4_gate_up<Variant::native4>, params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
+            ggml_cuda_kernel_launch(q4_gate_up<K, Variant::native4>, params, static_cast<const uint8_t *>(gate->data), native, rows, x, y);
         }
     } else if (w->type == GGML_TYPE_Q4_K) {
         const ggml_cuda_kernel_launch_params pair_params(dim3((int64_t(rows) + 31) / 32), dim3(threads), 0, stream);
@@ -837,12 +836,22 @@ static void launch_rdna35(const ggml_tensor * w, const ggml_tensor * gate, const
         } else {
             ggml_cuda_kernel_launch(q4_matvec_pair<K, Variant::native4>, pair_params, native, rows, x, y);
         }
-    } else if (const uint8_t * packed = K == 7680 ? packed_weights(w, stream) : nullptr) {
-        // K = 2048 is the head: packing it gains 3% for another 215 MB
+    } else if (const uint8_t * packed = K > 4096 ? packed_weights(w, stream) : nullptr) {
+        // the short K is mostly the head: packing LFM3's gains 3% for another 215 MB
         ggml_cuda_kernel_launch(q6_matvec<K, 8, true>, params, packed, rows, x, y);
     } else {
         ggml_cuda_kernel_launch(q6_matvec<K, 8, false>, params, native, rows, x, y);
     }
+}
+
+// The row lengths the single-column kernels are built for: LFM3-1.7B (2048, 7680) and Ministral 3 3B (3072, 4096, 9216).
+static bool rdna35_k(const int64_t k) {
+    return k == 2048 || k == 3072 || k == 4096 || k == 7680 || k == 9216;
+}
+
+// ... and those a gate/up pair can have
+static bool rdna35_embd(const int64_t k) {
+    return k <= 4096 && rdna35_k(k);
 }
 
 static bool rdna35_enabled() {
@@ -855,7 +864,7 @@ static bool rdna35_enabled() {
 
 bool ggml_cuda_mmvq_rdna35_gate_up(const ggml_tensor * up, const ggml_tensor * gate) {
     return rdna35_enabled() && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
-        up->src[0]->type == GGML_TYPE_Q4_K && gate->src[0]->type == GGML_TYPE_Q4_K && up->src[0]->ne[0] == 2048;
+        up->src[0]->type == GGML_TYPE_Q4_K && gate->src[0]->type == GGML_TYPE_Q4_K && rdna35_embd(up->src[0]->ne[0]);
 }
 
 bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -867,7 +876,7 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const auto aligned = [](const void * p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
     const int64_t k    = src0->ne[0];
     const int64_t rows = src0->ne[1];
-    if (ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) || (k != 2048 && k != 7680) ||
+    if (ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) || !rdna35_k(k) ||
         !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || rows > INT32_MAX - threads ||
         src1->type != GGML_TYPE_F32 || ggml_nelements(src1) != k ||
         dst->type != GGML_TYPE_F32 || ggml_nelements(dst) != rows ||
@@ -885,7 +894,7 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const ggml_tensor * gate = nullptr;
     if (fusion) {
         if (!fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale || fusion->shared_up ||
-            fusion->glu_op != GGML_GLU_OP_SWIGLU || src0->type != GGML_TYPE_Q4_K || k != 2048 ||
+            fusion->glu_op != GGML_GLU_OP_SWIGLU || src0->type != GGML_TYPE_Q4_K || !rdna35_embd(k) ||
             fusion->gate->type != GGML_TYPE_Q4_K || !ggml_are_same_shape(fusion->gate, src0) ||
             !ggml_is_contiguous(fusion->gate) || !aligned(fusion->gate->data)) {
             return false;
@@ -895,10 +904,13 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
     const auto * x = static_cast<const float *>(src1->data);
     auto       * y = static_cast<float *>(dst->data);
-    if (k == 2048) {
-        launch_rdna35<2048>(src0, gate, x, y, ctx.stream());
-    } else {
-        launch_rdna35<7680>(src0, gate, x, y, ctx.stream());
+    switch (k) {
+        case 2048: launch_rdna35<2048>(src0, gate, x, y, ctx.stream()); break;
+        case 3072: launch_rdna35<3072>(src0, gate, x, y, ctx.stream()); break;
+        case 4096: launch_rdna35<4096>(src0, gate, x, y, ctx.stream()); break;
+        case 7680: launch_rdna35<7680>(src0, gate, x, y, ctx.stream()); break;
+        case 9216: launch_rdna35<9216>(src0, gate, x, y, ctx.stream()); break;
+        default: GGML_ABORT("rdna35_k and this switch disagree");
     }
     return true;
 }
