@@ -485,6 +485,16 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+// Four 2-bit codes (one byte) -> four int8 symbols {-1, 0, 1, 2}[code] in byte lanes, spread in two mask-shift steps.
+// From PrismML's llama.cpp fork (MIT), ggml/src/ggml-cuda/vecdotq.cuh.
+static __device__ __forceinline__ int q2_0_symbols4_hip(const uint32_t b) {
+    const uint32_t y = (b & 0x33u) | ((b & 0xCCu) << 6);
+    const uint32_t z = (y & 0x0303u) | ((y & 0x3030u) << 12);
+    return (int) __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, z);
+}
+#endif // defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -507,12 +517,9 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
         const int u  = get_int_b4(bq8_1_chunk->qs, j*2+0);
         const int v  = get_int_b4(bq8_1_chunk->qs, j*2+1);
 
-#if defined(GGML_USE_HIP)
-        const uint32_t qx_indices = (q & 0x03) | ((q & 0x0C) << 6) | ((q & 0x30) << 12) | ((q & 0xC0) << 18);
-        const uint32_t qy_bits    = q >> 8;
-        const uint32_t qy_indices = (qy_bits & 0x03) | ((qy_bits & 0x0C) << 6) | ((qy_bits & 0x30) << 12) | ((qy_bits & 0xC0) << 18);
-        const int      qx         = ggml_hip_perm(0x020100FF, 0x020100FF, qx_indices);
-        const int      qy         = ggml_hip_perm(0x020100FF, 0x020100FF, qy_indices);
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+        const int qx = q2_0_symbols4_hip((uint32_t) q & 0xFFu);
+        const int qy = q2_0_symbols4_hip(((uint32_t) q >> 8) & 0xFFu);
 #else
         // unpack even and odd crumbs into byte values
         const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
