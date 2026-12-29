@@ -530,6 +530,11 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #ifndef GGML_HIP_MMVQ_RDNA3_5_ROWS
 #define GGML_HIP_MMVQ_RDNA3_5_ROWS 4
 #endif
+// Q2_0 with the crumbs activations is cheap to unpack, so one lane takes the rows in turn and shares the activation loads.
+// Ternary-Bonsai 9B on the same GPU, nwarps x rows: 1x1 23.0 tok/s, 4x4 26.1, 1x2 30.3, 1x4 33.2.
+#ifndef GGML_HIP_MMVQ_RDNA3_5_Q2_0_ROWS
+#define GGML_HIP_MMVQ_RDNA3_5_Q2_0_ROWS 4
+#endif
 static constexpr __host__ __device__ bool mmvq_rdna3_5_many_rows(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0:
@@ -761,6 +766,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && mmvq_rdna3_5_many_rows(type)) {
         return GGML_HIP_MMVQ_RDNA3_5_ROWS;
+    }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && type == GGML_TYPE_Q2_0) {
+        return GGML_HIP_MMVQ_RDNA3_5_Q2_0_ROWS;
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         switch (ncols_dst) {
