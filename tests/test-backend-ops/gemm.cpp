@@ -1348,6 +1348,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    // ... and of the Q2_0 kernel (Ternary-Bonsai 9B and 27B)
+    for (int64_t k : {4096, 5120, 6144, 12288, 17408}) {
+        for (int64_t m : {5, 16, 512, 2045}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
     // ... and their passes over a few columns
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {2, 3, 4, 5, 6, 7, 8, 13}) {

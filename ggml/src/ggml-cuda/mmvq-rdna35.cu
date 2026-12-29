@@ -1,7 +1,7 @@
 // Decode (single-column) matrix-vector kernels for RDNA3.5 (gfx115x), F32 activation in, F32 out.
 //
 // The activation is rounded to FP16 in LDS and the unpacked weights go through dot2acc with FP32
-// accumulation, so there is no separate Q8_1 quantization of src1. Only the shapes in
+// accumulation, so there is no separate Q8_1 quantization of src1. Q2_0 is the exception, its activation is int8. Only the shapes in
 // ggml_cuda_mmvq_rdna35 are specialized, everything else stays in mmvq.cu.
 #include "mmvq-rdna35.cuh"
 
@@ -1200,6 +1200,181 @@ __global__ void q6_stream_blocks(const uint8_t *__restrict__ src, uint8_t *__res
     }
 }
 
+// Q2_0 (ternary weights, one FP16 factor per 64). Everything a wave reads is one run of memory. For each 1024 of K: two steps of
+// q2_tiles x 512 bytes of codes, then q2_tiles x 128 bytes of factors. A tile is four rows; byte j of a word holds the codes
+// (weight + 1) of those four rows for the same j of K, row r at bits 2r.
+//
+// The activation is int8 with a factor per 32, as in Q8_1. A dot with the whole byte gives S0 + 4 S1 + 16 S2 + 64 S3, S_r being the sums
+// of the four rows, and the same with 6, 4 and 2 bits of it leaves out one row each: three masks a word and no shift. The rows
+// come apart by subtraction, once per 32 of K.
+constexpr int q2_chunk_k = 1024;
+constexpr int q2_tiles   = 2;
+constexpr int q2_chunk   = q2_tiles * (1024 + 128);
+constexpr int q2_block   = 18;
+
+// bytes of the staged activation: K codes and {factor, -factor * sum} for each 32
+static __host__ __device__ constexpr int q2_x_bytes(int k) {
+    return k + k / 32 * 8;
+}
+
+// Word i of a lane's eight goes to i * 32 + lane of the chunk, so that the lanes of a wave read consecutive words of LDS.
+__global__ __launch_bounds__(threads) void q2_quantize(const float *__restrict__ x, uint32_t *__restrict__ out, int k) {
+    const int j = int(blockIdx.x) * threads + int(threadIdx.x);
+    if (j >= k / 4) {
+        return;
+    }
+    const F4 f = read<F4, 16>(x + 4 * j);
+    float amax = fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3])));
+    amax = fmaxf(amax, __shfl_xor(amax, 1));
+    amax = fmaxf(amax, __shfl_xor(amax, 2));
+    amax = fmaxf(amax, __shfl_xor(amax, 4));
+    const float d  = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    uint32_t word = 0;
+    int      sum  = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int q = int(__builtin_rintf(f[i] * id));
+        word |= uint32_t(q & 0xff) << (8 * i);
+        sum  += q;
+    }
+    sum += __shfl_xor(sum, 1);
+    sum += __shfl_xor(sum, 2);
+    sum += __shfl_xor(sum, 4);
+    out[(j & ~255) + 32 * (j % 8) + j % 256 / 8] = word;
+    if (j % 8 == 0) {
+        float *factors = reinterpret_cast<float *>(out + k / 4) + 2 * (j / 8);
+        factors[0] = d;
+        factors[1] = -d * float(sum);
+    }
+}
+
+__device__ __forceinline__ int q2_dot(uint32_t x, uint32_t codes, int acc) {
+    return __builtin_amdgcn_sudot4(true, x, false, codes, acc, false);
+}
+
+// y = W x, or silu(G x) * (U x) with up as the first tile and gate as the second
+template<int K, int Threads, bool Gated>
+__global__ __launch_bounds__(Threads) void q2_stream(const uint8_t *__restrict__ weights, int rows, const U4 *__restrict__ x,
+                                                     float *__restrict__ y) {
+#ifdef MV_HAVE_FDOT2
+    __align__(16) __shared__ uint32_t lds[q2_x_bytes(K) / 4];
+    constexpr int stage = q2_x_bytes(K) / 16;
+    #pragma unroll
+    for (int i = int(threadIdx.x); i < stage; i += Threads) {
+        reinterpret_cast<U4 *>(lds)[i] = x[i];
+    }
+    lds_barrier();
+
+    constexpr int rows_per_wave = Gated ? 4 : 8;
+    const int wave = int(blockIdx.x) * (Threads / wave_size) + int(threadIdx.x) / wave_size;
+    const int lane = int(threadIdx.x) % wave_size;
+    if (wave * rows_per_wave >= rows) {
+        return;
+    }
+    const float   *factors = reinterpret_cast<const float *>(lds + K / 4);
+    const uint8_t *stream  = weights + size_t(wave) * (K / q2_chunk_k) * q2_chunk;
+    float acc[4 * q2_tiles] = {};
+    #pragma unroll 1
+    for (int c = 0; c < K / q2_chunk_k; ++c) {
+        const uint8_t *chunk = stream + c * q2_chunk;
+        U4 codes[2][q2_tiles];
+        U2 scale[q2_tiles];
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            #pragma unroll
+            for (int t = 0; t < q2_tiles; ++t) {
+                codes[s][t] = read<U4, 16>(chunk + 512 * (s * q2_tiles + t) + 16 * lane);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < q2_tiles; ++t) {
+            scale[t] = read<U2, 8>(chunk + 1024 * q2_tiles + 128 * t + 8 * (lane / 2));
+        }
+        int d[q2_tiles][4] = {};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t xs = lds[256 * c + 32 * i + lane];
+            #pragma unroll
+            for (int t = 0; t < q2_tiles; ++t) {
+                const uint32_t w = codes[i / 4][t][i % 4];
+                d[t][0] = q2_dot(xs, w & 0x03030303u, d[t][0]);
+                d[t][1] = q2_dot(xs, w & 0x0f0f0f0fu, d[t][1]);
+                d[t][2] = q2_dot(xs, w & 0x3f3f3f3fu, d[t][2]);
+                d[t][3] = q2_dot(xs, w,               d[t][3]);
+            }
+        }
+        const float dx  = factors[2 * (32 * c + lane)];
+        const float off = factors[2 * (32 * c + lane) + 1];
+        const float dxs[4] = { dx, dx * 0.25f, dx * 0.0625f, dx * 0.015625f };
+        #pragma unroll
+        for (int t = 0; t < q2_tiles; ++t) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int   s   = r ? d[t][r] - d[t][r - 1] : d[t][0];
+                const float dot = __builtin_fmaf(float(s), dxs[r], off);
+                acc[4 * t + r]  = __builtin_fmaf(dot, fp16_bits(uint16_t(scale[t][r / 2] >> (16 * (r % 2)))), acc[4 * t + r]);
+            }
+        }
+    }
+    // sums over the lanes; lane % 8 ends up with row lane % 8
+    #pragma unroll
+    for (int n = 4; n >= 1; n /= 2) {
+        const bool upper = lane & n;
+        #pragma unroll
+        for (int i = 0; i < n; ++i) {
+            const float keep = upper ? acc[i + n] : acc[i];
+            const float give = upper ? acc[i] : acc[i + n];
+            acc[i] = keep + __shfl_xor(give, n);
+        }
+    }
+    float sum = acc[0];
+    sum += __shfl_xor(sum, 8);
+    sum += __shfl_xor(sum, 16);
+    const int row = wave * rows_per_wave + lane;
+    if constexpr (Gated) {
+        const float gate = __shfl_xor(sum, 4);
+        if (lane < 4 && row < rows) {
+            y[row] = gate / (1.0f + __builtin_expf(-gate)) * sum;
+        }
+    } else if (lane < 8 && row < rows) {
+        y[row] = sum;
+    }
+#endif // MV_HAVE_FDOT2
+}
+
+// Native blocks to that layout, one thread for a tile's 64 of K. Rows past the end are zero.
+__global__ void q2_stream_blocks(const uint8_t *__restrict__ w, const uint8_t *__restrict__ gate, uint8_t *__restrict__ dst, int rows, int k) {
+    const size_t i      = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int    blocks = k / 64;
+    const int    b      = i % blocks;
+    const size_t tile   = i / blocks;
+    const size_t wave   = tile / q2_tiles;
+    const int    t      = tile % q2_tiles;
+    const size_t first  = gate ? wave * 4 : tile * 4;
+    if (first >= size_t(rows)) {
+        return;
+    }
+    const uint8_t *src   = gate && t ? gate : w;
+    uint8_t       *chunk = dst + (wave * (k / q2_chunk_k) + b / 16) * q2_chunk;
+    uint32_t codes[16] = {}; // four of K each
+    for (int r = 0; r < 4; ++r) {
+        if (first + r >= size_t(rows)) {
+            break;
+        }
+        const uint8_t *in = src + ((first + r) * blocks + b) * q2_block;
+        __builtin_memcpy(chunk + 1024 * q2_tiles + 128 * t + 8 * (b % 16) + 2 * r, in, 2);
+        for (int n = 0; n < 16; ++n) {
+            const uint32_t q = in[2 + n];
+            codes[n] |= ((q & 3) | (q >> 2 & 3) << 8 | (q >> 4 & 3) << 16 | (q >> 6 & 3) << 24) << (2 * r);
+        }
+    }
+    for (int n = 0; n < 16; ++n) { // two lanes of two steps of four words
+        const int lane = b % 16 * 2 + n / 8;
+        __builtin_memcpy(chunk + 512 * (n / 4 % 2 * q2_tiles + t) + 16 * lane + 4 * (n % 4), &codes[n], 4);
+    }
+}
+
 } // namespace
 
 // Packed copies of weights by the addresses of the matrix and of the gate it shares its stream with (0 without). The native tensors
@@ -1244,6 +1419,9 @@ void ggml_cuda_mmvq_rdna35_forget(const void * data, size_t size) {
 }
 
 // The packed copy of w (and gate), made on first use. Null if they have to be read in their native layout.
+// Memory that packing Q2_0 leaves free. Those models are chosen for their size, and the copy is as large again.
+constexpr size_t q2_reserve = size_t(768) << 20;
+
 static const uint8_t * packed_weights(const ggml_tensor * w, const ggml_tensor * gate, cudaStream_t stream) {
     const int mode = repack_mode();
     if (mode == 0) {
@@ -1275,15 +1453,24 @@ static const uint8_t * packed_weights(const ggml_tensor * w, const ggml_tensor *
     const int    blocks = w->ne[0] / block_k;
     void       * data   = nullptr;
     const size_t n_blocks = size_t(stream_waves(rows, gate)) * blocks * stream_tiles * tile_rows; // eight rows to a wave
-    const size_t bytes    = q6 ? stream_waves(rows, false) * q6_stream_bytes(blocks) : n_blocks * q4_bytes;
-    if (cudaMalloc(&data, bytes) != cudaSuccess) {
+    const bool   q2       = w->type == GGML_TYPE_Q2_0;
+    const size_t q2_tiled = size_t(stream_waves(rows, gate)) * q2_tiles; // tiles of four rows, also eight rows to a wave
+    const size_t bytes    = q2 ? q2_tiled / q2_tiles * (w->ne[0] / q2_chunk_k) * q2_chunk :
+                            q6 ? stream_waves(rows, false) * q6_stream_bytes(blocks) : n_blocks * q4_bytes;
+    size_t mem_free = 0, mem_total = 0;
+    const bool room = !q2 || (cudaMemGetInfo(&mem_free, &mem_total) == cudaSuccess && mem_free >= bytes + q2_reserve);
+    if (!room || cudaMalloc(&data, bytes) != cudaSuccess) {
         GGML_LOG_WARN("%s: no memory for a packed copy of %s, decoding it from the native layout\n", __func__, w->name);
         data = nullptr;
     } else {
         const ggml_cuda_kernel_launch_params params(dim3((n_blocks + threads - 1) / threads), dim3(threads), 0, stream);
         const auto * src = static_cast<const uint8_t *>(w->data);
         auto       * dst = static_cast<uint8_t *>(data);
-        if (q6) {
+        if (q2) {
+            const size_t n = q2_tiled * (w->ne[0] / 64);
+            const ggml_cuda_kernel_launch_params q2_params(dim3((n + threads - 1) / threads), dim3(threads), 0, stream);
+            ggml_cuda_kernel_launch(q2_stream_blocks, q2_params, src, gate ? static_cast<const uint8_t *>(gate->data) : nullptr, dst, rows, int(w->ne[0]));
+        } else if (q6) {
             ggml_cuda_kernel_launch(q6_stream_blocks, params, src, dst, rows, blocks);
         } else {
             ggml_cuda_kernel_launch(stream_blocks, params, src, gate ? static_cast<const uint8_t *>(gate->data) : nullptr, dst, rows, blocks);
@@ -1332,6 +1519,15 @@ static bool rdna35_embd(const int64_t k) {
     return k <= 4096 && rdna35_k(k);
 }
 
+// ... and those of the Q2_0 kernel: Ternary-Bonsai 9B (4096, 12288) and 27B (5120, 6144, 17408)
+static bool rdna35_q2_k(const int64_t k) {
+    return k == 4096 || k == 5120 || k == 6144 || k == 12288 || k == 17408;
+}
+
+static bool rdna35_q2_embd(const int64_t k) {
+    return k == 4096 || k == 5120;
+}
+
 static bool rdna35_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_RDNA35_MMVQ");
@@ -1341,8 +1537,11 @@ static bool rdna35_enabled() {
 }
 
 bool ggml_cuda_mmvq_rdna35_gate_up(const ggml_tensor * up, const ggml_tensor * gate) {
-    return rdna35_enabled() && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
-        up->src[0]->type == GGML_TYPE_Q4_K && gate->src[0]->type == GGML_TYPE_Q4_K && rdna35_embd(up->src[0]->ne[0]);
+    if (!rdna35_enabled() || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || up->src[0]->type != gate->src[0]->type) {
+        return false;
+    }
+    const int64_t k = up->src[0]->ne[0];
+    return up->src[0]->type == GGML_TYPE_Q4_K ? rdna35_embd(k) : up->src[0]->type == GGML_TYPE_Q2_0 && rdna35_q2_embd(k);
 }
 
 // whether type, shape and placement of a product fit the kernels, fusion aside
@@ -1354,7 +1553,9 @@ static bool rdna35_fits(const ggml_tensor * src0, const ggml_tensor * src1, cons
     const auto aligned = [](const void * p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
     const int64_t k    = src0->ne[0];
     const int64_t rows = src0->ne[1];
-    if (ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) || !rdna35_k(k) ||
+    const bool    type_fits = src0->type == GGML_TYPE_Q2_0 ? rdna35_q2_k(k) :
+                              (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) && rdna35_k(k);
+    if (ids || !type_fits ||
         !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || rows > INT32_MAX - threads ||
         src1->type != GGML_TYPE_F32 || ggml_nelements(src1) != k ||
         dst->type != GGML_TYPE_F32 || ggml_nelements(dst) != rows ||
@@ -1372,6 +1573,114 @@ bool ggml_cuda_mmvq_rdna35_plain(const ggml_tensor * mm) {
     return mm->op == GGML_OP_MUL_MAT && rdna35_fits(mm->src[0], mm->src[1], nullptr, mm);
 }
 
+// The converted form of the last activation of a context, FP16 for the batched kernels and int8 for Q2_0. Q, K, V and the attention
+// gate read one tensor, and a tensor does not change between its consumers in one graph, so it is converted once. A new graph
+// starts empty.
+struct half_slot {
+    const ggml_tensor * src  = nullptr;
+    H8                * data = nullptr;
+    size_t              n8   = 0;
+};
+static std::mutex                                             half_mutex;
+static std::map<const ggml_backend_cuda_context *, half_slot> half_slots;
+static std::map<const ggml_backend_cuda_context *, half_slot> q2_slots; // under half_mutex too
+
+void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    for (auto * slots : { &half_slots, &q2_slots }) {
+        const auto it = slots->find(ctx);
+        if (it != slots->end()) {
+            it->second.src = nullptr;
+        }
+    }
+}
+
+void ggml_cuda_rdna35_free(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    for (auto * slots : { &half_slots, &q2_slots }) {
+        const auto it = slots->find(ctx);
+        if (it != slots->end()) {
+            CUDA_CHECK(cudaFree(it->second.data));
+            slots->erase(it);
+        }
+    }
+}
+
+// makes room for n8 x 16 bytes in a slot whose activation changes
+static void half_slot_reserve(half_slot & slot, const size_t n8) {
+    if (slot.n8 < n8) {
+        if (slot.data) {
+            CUDA_CHECK(cudaFree(slot.data)); // waits for the queue
+        }
+        slot = {};
+        CUDA_CHECK(cudaMalloc((void **) &slot.data, n8 * sizeof(H8)));
+        slot.n8 = n8;
+    }
+}
+
+static const H8 * half_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    half_slot & slot = half_slots[&ctx];
+    if (slot.src == src1) {
+        return slot.data;
+    }
+    const size_t n8 = size_t(ggml_nelements(src1)) / 8;
+    half_slot_reserve(slot, n8);
+    const ggml_cuda_kernel_launch_params params(dim3(std::min<size_t>((n8 + 255) / 256, 1024)), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(mm_half, params, static_cast<const float *>(src1->data), slot.data, n8);
+    slot.src = src1;
+    return slot.data;
+}
+
+static const U4 * q2_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    std::lock_guard<std::mutex> lock(half_mutex);
+    half_slot & slot = q2_slots[&ctx];
+    if (slot.src != src1) {
+        const int k = ggml_nelements(src1);
+        half_slot_reserve(slot, q2_x_bytes(k) / sizeof(H8));
+        const ggml_cuda_kernel_launch_params params(dim3((k / 4 + threads - 1) / threads), dim3(threads), 0, ctx.stream());
+        ggml_cuda_kernel_launch(q2_quantize, params, static_cast<const float *>(src1->data), reinterpret_cast<uint32_t *>(slot.data), k);
+        slot.src = src1;
+    }
+    return reinterpret_cast<const U4 *>(slot.data);
+}
+
+// Long rows go in groups of 256 lanes: they share one copy of the activation in LDS.
+template <int K>
+static void launch_q2_k(const uint8_t * packed, const bool gated, const int rows, const U4 * x, float * y, cudaStream_t stream) {
+    constexpr int group = K > 8192 ? 256 : 128;
+    constexpr int waves = group / wave_size;
+    const ggml_cuda_kernel_launch_params params(dim3((stream_waves(rows, gated) + waves - 1) / waves), dim3(group), 0, stream);
+    if constexpr (K == 4096 || K == 5120) {
+        if (gated) {
+            ggml_cuda_kernel_launch(q2_stream<K, group, true>, params, packed, rows, x, y);
+            return;
+        }
+    }
+    GGML_ASSERT(!gated);
+    ggml_cuda_kernel_launch(q2_stream<K, group, false>, params, packed, rows, x, y);
+}
+
+// false without a packed copy, ggml's kernel reads the native blocks
+static bool launch_q2(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * gate, const ggml_tensor * src1, float * y) {
+    cudaStream_t stream = ctx.stream();
+    const uint8_t * packed = packed_weights(w, gate, stream);
+    if (!packed) {
+        return false;
+    }
+    const U4 * x    = q2_activation(ctx, src1);
+    const int  rows = w->ne[1];
+    switch (w->ne[0]) {
+        case  4096: launch_q2_k< 4096>(packed, gate, rows, x, y, stream); break;
+        case  5120: launch_q2_k< 5120>(packed, gate, rows, x, y, stream); break;
+        case  6144: launch_q2_k< 6144>(packed, gate, rows, x, y, stream); break;
+        case 12288: launch_q2_k<12288>(packed, gate, rows, x, y, stream); break;
+        case 17408: launch_q2_k<17408>(packed, gate, rows, x, y, stream); break;
+        default: GGML_ABORT("rdna35_q2_k and this switch disagree");
+    }
+    return true;
+}
+
 bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                            const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
     if (!rdna35_fits(src0, src1, ids, dst)) {
@@ -1381,14 +1690,19 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int64_t k = src0->ne[0];
 
     const ggml_tensor * gate = nullptr;
+    const bool q2 = src0->type == GGML_TYPE_Q2_0;
     if (fusion) {
         if (!fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale || fusion->shared_up ||
-            fusion->glu_op != GGML_GLU_OP_SWIGLU || src0->type != GGML_TYPE_Q4_K || !rdna35_embd(k) ||
-            fusion->gate->type != GGML_TYPE_Q4_K || !ggml_are_same_shape(fusion->gate, src0) ||
+            fusion->glu_op != GGML_GLU_OP_SWIGLU || (q2 ? !rdna35_q2_embd(k) : src0->type != GGML_TYPE_Q4_K || !rdna35_embd(k)) ||
+            fusion->gate->type != src0->type || !ggml_are_same_shape(fusion->gate, src0) ||
             !ggml_is_contiguous(fusion->gate) || reinterpret_cast<uintptr_t>(fusion->gate->data) % 16 != 0) {
             return false;
         }
         gate = fusion->gate;
+    }
+
+    if (q2) {
+        return launch_q2(ctx, src0, gate, src1, static_cast<float *>(dst->data));
     }
 
     const auto * x = static_cast<const float *>(src1->data);
@@ -1402,54 +1716,6 @@ bool ggml_cuda_mmvq_rdna35(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         default: GGML_ABORT("rdna35_k and this switch disagree");
     }
     return true;
-}
-
-// The FP16 form of the last activation a context converted. Q, K, V and the attention gate read one tensor, and a
-// tensor does not change between its consumers in one graph, so it is converted once. A new graph starts empty.
-struct half_slot {
-    const ggml_tensor * src  = nullptr;
-    H8                * data = nullptr;
-    size_t              n8   = 0;
-};
-static std::mutex                                             half_mutex;
-static std::map<const ggml_backend_cuda_context *, half_slot> half_slots;
-
-void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx) {
-    std::lock_guard<std::mutex> lock(half_mutex);
-    const auto it = half_slots.find(ctx);
-    if (it != half_slots.end()) {
-        it->second.src = nullptr;
-    }
-}
-
-void ggml_cuda_rdna35_free(const ggml_backend_cuda_context * ctx) {
-    std::lock_guard<std::mutex> lock(half_mutex);
-    const auto it = half_slots.find(ctx);
-    if (it != half_slots.end()) {
-        CUDA_CHECK(cudaFree(it->second.data));
-        half_slots.erase(it);
-    }
-}
-
-static const H8 * half_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
-    std::lock_guard<std::mutex> lock(half_mutex);
-    half_slot & slot = half_slots[&ctx];
-    if (slot.src == src1) {
-        return slot.data;
-    }
-    const size_t n8 = size_t(ggml_nelements(src1)) / 8;
-    if (slot.n8 < n8) {
-        if (slot.data) {
-            CUDA_CHECK(cudaFree(slot.data)); // waits for the queue
-        }
-        slot = {};
-        CUDA_CHECK(cudaMalloc((void **) &slot.data, n8 * sizeof(H8)));
-        slot.n8 = n8;
-    }
-    const ggml_cuda_kernel_launch_params params(dim3(std::min<size_t>((n8 + 255) / 256, 1024)), dim3(256), 0, ctx.stream());
-    ggml_cuda_kernel_launch(mm_half, params, static_cast<const float *>(src1->data), slot.data, n8);
-    slot.src = src1;
-    return slot.data;
 }
 
 static bool mmq_rdna35_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
