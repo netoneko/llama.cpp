@@ -4822,6 +4822,11 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    static const int n_tail_unsplit = [] {
+                        const char * env = getenv("LLAMA_SERVER_TAIL_UNSPLIT");
+                        return env ? atoi(env) : 128;
+                    }();
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4879,7 +4884,10 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        // a short continuation, like the result of a tool, is not split: the checkpoint made before it is enough, and
+                        // a pass over four tokens can cost as much as one over all of them
+                        const bool short_tail = slot.task->n_tokens() - (slot.prompt.n_tokens() - (int) (batch.size() - n_tokens_prev)) <= n_tail_unsplit;
+                        if (do_checkpoint && !short_tail) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
