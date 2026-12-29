@@ -485,16 +485,6 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
-#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
-// Four 2-bit codes (one byte) -> four int8 symbols {-1, 0, 1, 2}[code] in byte lanes, spread in two mask-shift steps.
-// From PrismML's llama.cpp fork (MIT), ggml/src/ggml-cuda/vecdotq.cuh.
-static __device__ __forceinline__ int q2_0_symbols4_hip(const uint32_t b) {
-    const uint32_t y = (b & 0x33u) | ((b & 0xCCu) << 6);
-    const uint32_t z = (y & 0x0303u) | ((y & 0x3030u) << 12);
-    return (int) __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, z);
-}
-#endif // defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
-
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -504,6 +494,23 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     // Q8_1: 32 elements per block with individual scales
     // iqs selects which of the 2 chunks of 32 elements to process (0-1)
 
+#if defined(GGML_USE_HIP)
+    // The activations are in the crumbs layout of quantize_q8_1: the codes 0..3 (weight + 1) are used as they are, four to a
+    // word, and sum(q*(c - 1)) = sum(q*c) - sum(q). The idea is from the PQ2_0 kernels of PrismML's llama.cpp fork (MIT).
+    const block_q8_1 * y = bq8_1 + iqs;
+    int sumc = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint32_t w; // blocks are only 2-byte aligned
+        __builtin_memcpy(&w, bq2_0->qs + iqs*8 + j*4, sizeof(w));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumc = ggml_cuda_dp4a(get_int_b4(y->qs, j*4 + k), (int) ((w >> (2*k)) & 0x03030303u), sumc);
+        }
+    }
+    const int sum = ((const int16_t *) &y->ds)[1];
+    return (float) bq2_0->d * __low2float(y->ds) * (sumc - sum);
+#else
     const float     d2 = bq2_0->d;
     const int16_t * qs = (const int16_t *) bq2_0->qs + iqs * 4;
 
@@ -517,17 +524,12 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
         const int u  = get_int_b4(bq8_1_chunk->qs, j*2+0);
         const int v  = get_int_b4(bq8_1_chunk->qs, j*2+1);
 
-#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
-        const int qx = q2_0_symbols4_hip((uint32_t) q & 0xFFu);
-        const int qy = q2_0_symbols4_hip(((uint32_t) q >> 8) & 0xFFu);
-#else
         // unpack even and odd crumbs into byte values
         const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
         const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
         // unshuffle values
         const int qx = __byte_perm(qe, qo, 0x5140);
         const int qy = __byte_perm(qe, qo, 0x7362);
-#endif // defined(GGML_USE_HIP)
 
         sumi = ggml_cuda_dp4a(u, qx, sumi);
         sumi = ggml_cuda_dp4a(v, qy, sumi);
@@ -536,6 +538,7 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     // Apply Q2_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d2 * d8 * sumi;
+#endif // defined(GGML_USE_HIP)
 }
 
 static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(

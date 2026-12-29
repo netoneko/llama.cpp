@@ -156,7 +156,9 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-template <typename src_t>
+// crumbs: the layout vec_dot_q2_0_q8_1 reads on HIP. Element e of each group of 16 is stored at (e % 4)*4 + e/4, so that
+// (code word >> 2k) & 0x03030303 lines up with activation word k, and ds.y holds the raw int16 sum of the 32 values.
+template <typename src_t, bool crumbs>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
@@ -198,13 +200,24 @@ static __global__ void quantize_q8_1(
 
     const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 
-    y[ib].qs[iqs] = q;
+    if constexpr (crumbs) {
+        const int e = iqs % 16;
+        y[ib].qs[iqs - e + (e % 4)*4 + e / 4] = q;
+    } else {
+        y[ib].qs[iqs] = q;
+    }
 
     if (iqs > 0) {
         return;
     }
 
-    y[ib].ds = make_half2(d, d * sum);
+    if constexpr (crumbs) {
+        // |sum| <= 32*127 fits int16
+        y[ib].ds = make_half2(d, 0.0f);
+        ((int16_t *) &y[ib].ds)[1] = (int16_t) sum;
+    } else {
+        y[ib].ds = make_half2(d, d * sum);
+    }
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -699,7 +712,7 @@ template <typename src_t>
 static void quantize_row_q8_1_cuda(
         const src_t * x, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool crumbs) {
     GGML_ASSERT(ne0 % QK8_1 == 0);
 
     const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
@@ -708,15 +721,22 @@ static void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+#if defined(GGML_USE_HIP)
+    if (crumbs) {
+        ggml_cuda_kernel_launch(quantize_q8_1<src_t, true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
+    GGML_ASSERT(!crumbs);
+    ggml_cuda_kernel_launch(quantize_q8_1<src_t, false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
 }
 
 void quantize_row_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool crumbs) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_row_q8_1_cuda(x_t, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+        quantize_row_q8_1_cuda(x_t, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream, crumbs);
     });
 }
 

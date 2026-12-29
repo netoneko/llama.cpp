@@ -1725,15 +1725,21 @@ static void mul_mat_vec_q_switch_type(
 }
 
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
-static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
-    if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_type type_src0, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    const bool crumbs = type_src0 == GGML_TYPE_Q2_0; // its own layout, a producer's rows do not fit
+#else
+    const bool crumbs = false;
+    GGML_UNUSED(type_src0);
+#endif // defined(GGML_USE_HIP)
+    if (const void * src1_q8_1_d = crumbs ? nullptr : ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
         return src1_q8_1_d;
     }
     const size_t  ts_src1     = ggml_type_size(src1->type);
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     src1_q8_1.alloc(src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1);
     quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
-        ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
+        ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream, crumbs);
     return src1_q8_1.get();
 }
 
@@ -1838,7 +1844,7 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, dsts[0]->src[0]->type, src1, src1_q8_1, stream);
 
     // one launch per weight type, in the order of first appearance
     bool done[MMVQ_MAX_GROUP_SIZE] = {};
@@ -1987,7 +1993,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src0->type, src1, src1_q8_1, stream);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
