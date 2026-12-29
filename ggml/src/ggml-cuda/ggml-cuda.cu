@@ -1200,7 +1200,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
-    ggml_cuda_mmvq_rdna35_forget(ctx->dev_ptr, buffer->size);
+    ggml_cuda_rdna35_free_buffer(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -1265,6 +1265,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_rdna35_native((const char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1293,6 +1294,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_rdna35_native((const char *) tensor->data + offset, n_copies * stride_tensor);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1341,6 +1343,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
         if (sizes[i] == 0) {
             continue;
         }
+        ggml_cuda_rdna35_native((const char *) tensors[i]->data + offsets[i], sizes[i]);
         CUDA_CHECK(cudaMemcpyAsync(
             data[i],
             (const char *) tensors[i]->data + offsets[i],
@@ -1356,6 +1359,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_rdna35_native(src->data, ggml_nbytes(src));
         ggml_cuda_mmvq_rdna35_forget(dst->data, ggml_nbytes(src));
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
@@ -1405,6 +1409,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_cuda_set_device(dst_ctx->device);
 
     for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_rdna35_native(srcs[i]->data, ggml_nbytes(srcs[i]));
         ggml_cuda_mmvq_rdna35_forget(dsts[i]->data, ggml_nbytes(srcs[i]));
     }
     for (size_t i = 0; i < n_tensors; i++) {
@@ -2428,6 +2433,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_rdna35_native((const char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
@@ -2450,6 +2456,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_rdna35_native((const char *) tensor->data + offset, n_copies * stride_tensor);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2480,6 +2487,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         return false;
     }
 
+    ggml_cuda_rdna35_native(src->data, ggml_nbytes(src));
     ggml_cuda_mmvq_rdna35_forget(dst->data, ggml_nbytes(dst));
 
     if (backend_src != backend_dst) {
@@ -2985,7 +2993,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
-    ggml_cuda_rdna35_graph_begin(cuda_ctx);
+    ggml_cuda_rdna35_graph_begin(cuda_ctx, cgraph);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

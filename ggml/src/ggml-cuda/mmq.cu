@@ -186,6 +186,11 @@ void ggml_cuda_mul_mat_q(
     if (ggml_cuda_mmq_rdna35(ctx, src0, src1, ids, dst, fusion)) {
         return;
     }
+    // the kernels below read the native blocks
+    ggml_cuda_rdna35_native(src0->data, ggml_nbytes(src0));
+    if (fusion && fusion->gate) {
+        ggml_cuda_rdna35_native(fusion->gate->data, ggml_nbytes(fusion->gate));
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.

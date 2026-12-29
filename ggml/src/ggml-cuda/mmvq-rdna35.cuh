@@ -28,6 +28,13 @@ int64_t ggml_cuda_mmq_rdna35_min_cols();
 // gate/up/SWIGLU for a batch of columns, the products in between never written. False if it does not fit.
 bool ggml_cuda_mmq_rdna35_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
 
+// Q2_0 weights are packed in place on first use by the kernels above. Everything else that reads the memory of a tensor calls this first and
+// gets the native blocks back. Cheap when nothing in [data, data + size) is packed.
+void ggml_cuda_rdna35_native(const void * data, size_t size);
+
+// Forgets all of a buffer that is about to be freed.
+void ggml_cuda_rdna35_free_buffer(const void * data, size_t size);
+
 // The FP16 activation shared between the consumers of a tensor: call at the start of each graph and when the context goes.
-void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx);
+void ggml_cuda_rdna35_graph_begin(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph);
 void ggml_cuda_rdna35_free(const ggml_backend_cuda_context * ctx);
