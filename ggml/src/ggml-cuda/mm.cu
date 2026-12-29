@@ -12,6 +12,7 @@
 #include "mmvq-rdna35.cuh"
 #include "mm-small-k.cuh"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 
@@ -473,6 +474,31 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#ifdef GGML_HIP_NO_HIPBLAS
+// Without BLAS, an F32 weight with more src1 columns than MMVF takes (and no MMF kernel for the GPU) is computed by MMVF
+// in groups of MMVF_MAX_BATCH_SIZE columns, e.g. the n_embd x n_head gate projections of a hybrid attention layer.
+// The model loader asks supports_op about a 512 column batch and puts the weight on the CPU for good if it is refused,
+// so without this even single-token steps leave the GPU.
+static bool ggml_cuda_should_split_mmvf(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc, int warp_size) {
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+        && src1->ne[1] > MMVF_MAX_BATCH_SIZE
+        && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, MMVF_MAX_BATCH_SIZE, /*mul_mat_id =*/ false,
+                src1->ne[2]*src1->ne[3]);
+}
+
+static void ggml_cuda_mul_mat_split_mmvf(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    for (int64_t i = 0; i < src1->ne[1]; i += MMVF_MAX_BATCH_SIZE) {
+        ggml_tensor src1_part = *src1;
+        ggml_tensor dst_part  = *dst;
+        src1_part.ne[1] = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, src1->ne[1] - i);
+        dst_part.ne[1]  = src1_part.ne[1];
+        src1_part.data  = (char *) src1->data + i*src1->nb[1];
+        dst_part.data   = (char *) dst->data  + i*dst->nb[1];
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_part, nullptr, &dst_part);
+    }
+}
+#endif // GGML_HIP_NO_HIPBLAS
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -550,6 +576,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+#ifdef GGML_HIP_NO_HIPBLAS
+    if (ggml_cuda_should_split_mmvf(src0, src1, dst, cc, warp_size)) {
+        ggml_cuda_mul_mat_split_mmvf(ctx, src0, src1, dst);
+        return false;
+    }
+#endif // GGML_HIP_NO_HIPBLAS
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -614,6 +646,9 @@ bool ggml_cuda_mul_mat_needs_blas(const ggml_tensor * dst, int device) {
         return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    if (ggml_cuda_should_split_mmvf(src0, src1, dst, cc, warp_size)) {
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
